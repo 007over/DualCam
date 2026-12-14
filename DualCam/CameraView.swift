@@ -909,10 +909,11 @@ struct CameraView: View {
         .onChange(of: model.isRecording) { recording in
             recordStart = recording ? Date() : nil
         }
-        .overlay(alignment: .bottom) {
+        .overlay(alignment: .top) {
             if showFormat {
                 formatPicker
-                    .transition(.move(edge: .bottom))
+                    .padding(.top, 168)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
         .animation(.easeInOut(duration: 0.25), value: showFormat)
@@ -996,7 +997,6 @@ struct CameraView: View {
         .padding(.vertical, 14)
         .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .padding(.horizontal, 12)
-        .padding(.bottom, 12)
     }
 
     private func captureWithTimer() {
