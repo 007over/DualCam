@@ -590,7 +590,7 @@ struct CameraView: View {
             let pipHeight = pipWidth * 16 / 9
             let pipFrame = pipFrame(in: geo.size, width: pipWidth, height: pipHeight)
             ZStack {
-                DualPreview(model: model, pipFrame: pipFrame, mainIsBack: mainIsBack, swapEvents: events)
+                DualPreview(model: model, pipFrame: pipFrame, mainIsBack: mainIsBack)
                     .ignoresSafeArea()
                 Color.clear
                     .contentShape(Rectangle())
@@ -833,6 +833,7 @@ struct CameraView: View {
 
 /// In-app gallery of recorded videos, without leaving the tool.
 private struct DualGalleryView: View {
+    @Environment(\.dismiss) private var dismiss
     @State private var assets: [PHAsset] = []
     @State private var thumbnails: [String: UIImage] = [:]
     @State private var playing: PHAsset?
@@ -923,6 +924,7 @@ extension PHAsset: @retroactive Identifiable {
 
 private struct DualPlayerView: View {
     let asset: PHAsset
+    @Environment(\.dismiss) private var dismiss
     @State private var player: AVPlayer?
 
     var body: some View {
