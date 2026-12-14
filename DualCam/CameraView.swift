@@ -788,6 +788,20 @@ struct CameraView: View {
                         }
                         .onEnded { _ in
                             zoomBase = zoom
+                        }
+                        .onEnded { _ in
+                            guard var center = pipCenter else { return }
+                            let left = pipFrame.width / 2 + 16
+                            let right = geo.size.width - pipFrame.width / 2 - 16
+                            let top = pipFrame.height / 2 + 112
+                            let bottom = geo.size.height - pipFrame.height / 2 - 224
+                            if abs(center.x - left) < 28 { center.x = left }
+                            if abs(center.x - right) < 28 { center.x = right }
+                            if abs(center.y - top) < 28 { center.y = top }
+                            if abs(center.y - bottom) < 28 { center.y = bottom }
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                pipCenter = center
+                            }
                         })
                     .onTapGesture { location in
                         focusPoint = location
@@ -827,10 +841,10 @@ struct CameraView: View {
                     .gesture(DragGesture(minimumDistance: 8)
                         .onChanged { value in
                             pipCenter = CGPoint(
-                                x: min(max(value.location.x, pipFrame.width / 2 + 8),
-                                       geo.size.width - pipFrame.width / 2 - 8),
+                                x: min(max(value.location.x, pipFrame.width / 2 + 16),
+                                       geo.size.width - pipFrame.width / 2 - 16),
                                 y: min(max(value.location.y, pipFrame.height / 2 + 112),
-                                       geo.size.height - pipFrame.height / 2 - 190))
+                                       geo.size.height - pipFrame.height / 2 - 224))
                         })
                 }
                 VStack(spacing: 0) {
