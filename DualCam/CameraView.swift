@@ -768,8 +768,8 @@ struct CameraView: View {
     @State private var torchOn = false
     @State private var isPhotoMode = true
     @State private var pipEnabled = false
-    @State private var is4K = false
-    @State private var fps = 30
+    @AppStorage("dualcam.is4K") private var is4K = false
+    @AppStorage("dualcam.fps") private var fps = 30
     @State private var showFormat = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var showGrid = false
@@ -906,6 +906,8 @@ struct CameraView: View {
         .background(.black)
         .statusBarHidden(true)
         .onAppear {
+            model.targetMaxDimension = is4K ? 3840 : 1920
+            model.targetFPS = Double(fps)
             model.start()
             model.fetchLatestThumbnail()
         }
@@ -922,7 +924,7 @@ struct CameraView: View {
         .overlay(alignment: .top) {
             if showFormat {
                 formatPicker
-                    .padding(.top, 168)
+                    .padding(.top, 104)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
         }
@@ -1116,7 +1118,9 @@ struct CameraView: View {
                         .foregroundStyle(pipEnabled ? .yellow : .white.opacity(0.9))
                     }
                     Button {
-                        showFormat = true
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            showFormat.toggle()
+                        }
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: "video")
