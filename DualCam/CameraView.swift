@@ -1368,11 +1368,20 @@ private struct MediaViewerView: View {
     @State private var index: Int
     @State private var dragOffset: CGFloat = 0
     @State private var editing = false
+    @State private var immersive = false
+    @State private var showInfo = false
+    @State private var shareItems: [Any]?
+    @State private var thumbnails: [String: UIImage] = [:]
+    @State private var favoriteTick = 0
     @Environment(\.dismiss) private var dismiss
 
     init(assets: [PHAsset], startIndex: Int) {
         _assets = State(initialValue: assets)
         _index = State(initialValue: startIndex)
+    }
+
+    private var current: PHAsset? {
+        assets.indices.contains(index) ? assets[index] : nil
     }
 
     var body: some View {
@@ -1384,7 +1393,9 @@ private struct MediaViewerView: View {
                         if asset.mediaType == .video {
                             DualPlayerView(asset: asset)
                         } else {
-                            PhotoPageView(asset: asset)
+                            PhotoPageView(asset: asset) {
+                                withAnimation(.easeInOut(duration: 0.25)) { immersive.toggle() }
+                            }
                         }
                     }
                     .tag(page)
@@ -1407,59 +1418,218 @@ private struct MediaViewerView: View {
                         withAnimation(.easeOut(duration: 0.2)) { dragOffset = 0 }
                     }
                 })
-            VStack {
-                HStack {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 40, height: 40)
-                            .background(.black.opacity(0.4), in: Circle())
-                    }
-                    Spacer()
-                    Text("\(index + 1) / \(assets.count)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                Spacer()
-                HStack(spacing: 56) {
-                    if assets.indices.contains(index), assets[index].mediaType == .image {
-                        Button {
-                            editing = true
-                        } label: {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.title3)
-                                .foregroundStyle(.white)
-                        }
-                    }
-                    Button {
-                        deleteCurrent()
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.title3)
-                            .foregroundStyle(.white)
-                    }
-                }
-                .padding(.bottom, 28)
+            if !immersive {
+                chrome
+                    .transition(.opacity)
             }
         }
-        .statusBarHidden(true)
+        .statusBarHidden(immersive)
+        .onAppear(perform: loadThumbnails)
         .sheet(isPresented: $editing) {
-            if assets.indices.contains(index) {
-                PhotoEditorView(asset: assets[index])
+            if let current {
+                PhotoEditorView(asset: current)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { shareItems != nil },
+            set: { if !$0 { shareItems = nil } })) {
+            if let shareItems {
+                ShareSheet(items: shareItems)
+            }
+        }
+        .sheet(isPresented: $showInfo) {
+            if let current {
+                infoSheet(asset: current)
+            }
+        }
+    }
+
+    private var chrome: some View {
+        VStack(spacing: 0) {
+            HStack {
+                chromeButton("chevron.left") { dismiss() }
+                Spacer()
+                if let date = current?.creationDate {
+                    VStack(spacing: 1) {
+                        Text(date, format: .dateTime.month().day())
+                            .font(.subheadline.weight(.semibold))
+                        Text(date, format: .dateTime.hour().minute())
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 7)
+                    .background(.black.opacity(0.45), in: Capsule())
+                }
+                Spacer()
+                Color.clear.frame(width: 44, height: 44)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            Spacer()
+                .allowsHitTesting(false)
+            filmstrip
+            HStack {
+                chromeButton("square.and.arrow.up") { shareCurrent() }
+                Spacer()
+                HStack(spacing: 34) {
+                    chromeButton(current?.isFavorite == true ? "heart.fill" : "heart") {
+                        toggleFavorite()
+                    }
+                    chromeButton("info.circle") { showInfo = true }
+                    if current?.mediaType == .image {
+                        chromeButton("slider.horizontal.3") { editing = true }
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.45), in: Capsule())
+                Spacer()
+                chromeButton("trash") { deleteCurrent() }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 26)
+        }
+        .id(favoriteTick)
+    }
+
+    private func chromeButton(_ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var filmstrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { page, asset in
+                        Button {
+                            withAnimation { index = page }
+                        } label: {
+                            Group {
+                                if let image = thumbnails[asset.localIdentifier] {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    Color.white.opacity(0.1)
+                                }
+                            }
+                            .frame(width: page == index ? 44 : 32, height: 44)
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .strokeBorder(.white, lineWidth: page == index ? 2 : 0))
+                        }
+                        .buttonStyle(.plain)
+                        .id(page)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+            .onChange(of: index) { newIndex in
+                withAnimation { proxy.scrollTo(newIndex, anchor: .center) }
+            }
+        }
+        .frame(height: 48)
+    }
+
+    private func infoSheet(asset: PHAsset) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(L("Info"))
+                .font(.headline)
+                .foregroundStyle(.white)
+            if let date = asset.creationDate {
+                infoRow(L("Date"), date.formatted(date: .long, time: .shortened))
+            }
+            infoRow(L("Dimensions"), "\(asset.pixelWidth) × \(asset.pixelHeight)")
+            if asset.mediaType == .video {
+                infoRow(L("Duration"),
+                        String(format: "%d:%02d", Int(asset.duration) / 60, Int(asset.duration) % 60))
+            }
+            Spacer()
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.black)
+        .presentationDetents([.height(240)])
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).foregroundStyle(.white.opacity(0.6))
+            Spacer()
+            Text(value).foregroundStyle(.white)
+        }
+        .font(.subheadline)
+    }
+
+    private func loadThumbnails() {
+        for asset in assets where thumbnails[asset.localIdentifier] == nil {
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 120, height: 120),
+                contentMode: .aspectFill,
+                options: nil) { image, _ in
+                if let image {
+                    DispatchQueue.main.async {
+                        thumbnails[asset.localIdentifier] = image
+                    }
+                }
+            }
+        }
+    }
+
+    private func toggleFavorite() {
+        guard let current else { return }
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest(for: current).isFavorite = !current.isFavorite
+        } completionHandler: { success, _ in
+            if success {
+                DispatchQueue.main.async { favoriteTick += 1 }
+            }
+        }
+    }
+
+    private func shareCurrent() {
+        guard let current else { return }
+        if current.mediaType == .video {
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = true
+            PHImageManager.default().requestAVAsset(forVideo: current, options: options) { avAsset, _, _ in
+                if let url = (avAsset as? AVURLAsset)?.url {
+                    DispatchQueue.main.async { shareItems = [url] }
+                }
+            }
+        } else {
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = true
+            PHImageManager.default().requestImage(
+                for: current,
+                targetSize: PHImageManagerMaximumSize,
+                contentMode: .aspectFit,
+                options: options) { image, info in
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if let image, !degraded {
+                    DispatchQueue.main.async { shareItems = [image] }
+                }
             }
         }
     }
 
     private func deleteCurrent() {
-        guard assets.indices.contains(index) else { return }
-        let asset = assets[index]
+        guard let current else { return }
         PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.deleteAssets([asset] as NSArray)
+            PHAssetChangeRequest.deleteAssets([current] as NSArray)
         } completionHandler: { success, _ in
             guard success else { return }
             DispatchQueue.main.async {
@@ -1472,6 +1642,14 @@ private struct MediaViewerView: View {
             }
         }
     }
+}
+
+private struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 private struct PhotoEditorView: View {
@@ -1619,6 +1797,7 @@ private extension UIImage {
 
 private struct PhotoPageView: View {
     let asset: PHAsset
+    var onTap: () -> Void = {}
     @State private var image: UIImage?
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
@@ -1636,6 +1815,7 @@ private struct PhotoPageView: View {
                             scale = min(max(baseScale * value, 1), 5)
                         }
                         .onEnded { _ in baseScale = scale })
+                    .onTapGesture { onTap() }
                     .onTapGesture(count: 2) {
                         withAnimation(.easeInOut(duration: 0.25)) {
                             scale = scale > 1 ? 1 : 2.5
