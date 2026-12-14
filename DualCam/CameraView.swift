@@ -1484,7 +1484,7 @@ private struct DualGalleryView: View {
                         }
                         .disabled(selected.isEmpty)
                     }
-                    .foregroundStyle(.black)
+                    .foregroundStyle(.white)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 14)
                     .background(.white.opacity(0.95))
@@ -1612,23 +1612,29 @@ private struct MediaViewerView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            TabView(selection: $index) {
-                ForEach(Array(assets.enumerated())
-                    .filter { abs($0.offset - index) <= 3 },
-                    id: \.element.localIdentifier) { page, asset in
-                    Group {
-                        if asset.mediaType == .video {
-                            DualPlayerView(asset: asset)
-                        } else {
-                            PhotoPageView(asset: asset) {
-                                withAnimation(.easeInOut(duration: 0.25)) { immersive.toggle() }
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 0) {
+                    ForEach(Array(assets.enumerated()),
+                            id: \.element.localIdentifier) { page, asset in
+                        Group {
+                            if asset.mediaType == .video {
+                                DualPlayerView(asset: asset)
+                            } else {
+                                PhotoPageView(asset: asset) {
+                                    withAnimation(.easeInOut(duration: 0.25)) { immersive.toggle() }
+                                }
                             }
                         }
+                        .containerRelativeFrame([.horizontal, .vertical])
+                        .id(page)
                     }
-                    .tag(page)
                 }
+                .scrollTargetLayout()
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: Binding(
+                get: { index },
+                set: { if let value = $0 { index = value } }))
             .offset(y: dragOffset)
             .opacity(Double(1 - min(abs(dragOffset) / CGFloat(500), CGFloat(0.6))))
             .simultaneousGesture(DragGesture(minimumDistance: 24)
