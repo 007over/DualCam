@@ -44,9 +44,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     private let backPhotoOutput = AVCapturePhotoOutput()
     private let frontPhotoOutput = AVCapturePhotoOutput()
     private var photoImages: [Bool: UIImage] = [:]
+    private var pendingLiveURL: URL?
     private var photoMainIsBack = true
     var flashOn = false
-    var pipEnabled = true
+    var pipEnabled = false
     var targetMaxDimension: Int32 = 1920
     var targetFPS: Double = 30
     private var configured = false
@@ -193,10 +194,18 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             if isBack && flashOn && output.supportedFlashModes.contains(.on) {
                 settings.flashMode = .on
             }
-            output.capturePhoto(with: settings, delegate: PhotoCaptureDelegate { [weak self] image in
+            var liveURL: URL?
+            if !pipEnabled, output.isLivePhotoCaptureEnabled {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("live-\(UUID().uuidString).mov")
+                settings.livePhotoMovieFileURL = url
+                liveURL = url
+            }
+            output.capturePhoto(with: settings, delegate: PhotoCaptureDelegate(liveURL: liveURL) { [weak self] image, live in
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if let image { self.photoImages[isBack] = image }
+                    if let live { self.pendingLiveURL = live }
                     if self.photoImages.count == (self.pipEnabled ? 2 : 1) {
                         self.saveCompositePhoto()
                     }
@@ -209,11 +218,18 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         if !pipEnabled, let single = photoImages.values.first {
             photoImages = [:]
             if let data = single.jpegData(compressionQuality: 0.92) {
+                let live = pendingLiveURL
+                pendingLiveURL = nil
                 PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
                     guard status == .authorized || status == .limited else { return }
                     PHPhotoLibrary.shared().performChanges {
-                        PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+                        let request = PHAssetCreationRequest.forAsset()
+                        request.addResource(with: .photo, data: data, options: nil)
+                        if let live {
+                            request.addResource(with: .pairedVideo, fileURL: live, options: nil)
+                        }
                     } completionHandler: { success, _ in
+                        if let live { try? FileManager.default.removeItem(at: live) }
                         if success { DispatchQueue.main.async { self?.fetchLatestThumbnail() } }
                     }
                 }
@@ -370,6 +386,12 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         session.addOutputWithNoConnections(frontOutput)
         session.addOutputWithNoConnections(backPhotoOutput)
         session.addOutputWithNoConnections(frontPhotoOutput)
+        if backPhotoOutput.isLivePhotoCaptureSupported {
+            backPhotoOutput.isLivePhotoCaptureEnabled = true
+        }
+        if frontPhotoOutput.isLivePhotoCaptureSupported {
+            frontPhotoOutput.isLivePhotoCaptureEnabled = true
+        }
 
         guard let backPort = backInput.ports(for: .video,
                                              sourceDeviceType: backDevice.deviceType,
@@ -906,6 +928,7 @@ struct CameraView: View {
         .background(.black)
         .statusBarHidden(true)
         .onAppear {
+            model.pipEnabled = pipEnabled
             model.targetMaxDimension = is4K ? 3840 : 1920
             model.targetFPS = Double(fps)
             model.start()
@@ -1263,6 +1286,11 @@ private struct DualGalleryView: View {
     @State private var selecting = false
     @State private var selected: Set<String> = []
     @State private var shareItems: [Any]?
+    @State private var showFavoritesOnly = false
+
+    private var displayed: [PHAsset] {
+        showFavoritesOnly ? assets.filter(\.isFavorite) : assets
+    }
 
     var body: some View {
         NavigationStack {
@@ -1270,7 +1298,7 @@ private struct DualGalleryView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
                                          count: min(max(columns, 2), 6)),
                           spacing: 2) {
-                    ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { index, asset in
+                    ForEach(Array(displayed.enumerated()), id: \.element.localIdentifier) { index, asset in
                         Button {
                             if selecting {
                                 if selected.contains(asset.localIdentifier) {
@@ -1319,24 +1347,47 @@ private struct DualGalleryView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .top) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L("Library"))
+                        .font(.largeTitle.bold())
+                        .foregroundStyle(.black)
+                    if let first = displayed.last?.creationDate,
+                       let last = displayed.first?.creationDate {
+                        Text("\(first.formatted(date: .abbreviated, time: .omitted)) – \(last.formatted(date: .abbreviated, time: .omitted))")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.black.opacity(0.75))
+                    }
+                    Picker("", selection: $showFavoritesOnly) {
+                        Text(L("All")).tag(false)
+                        Text(L("Favorites")).tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 200)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.white.opacity(0.92))
+            }
             .simultaneousGesture(MagnificationGesture()
                 .onChanged { value in
                     let target = Int((Double(pinchBase) / Double(value)).rounded())
                     columns = min(max(target, 2), 6)
                 }
                 .onEnded { _ in pinchBase = columns })
-            .background(.black)
-            .navigationTitle(L("Gallery"))
+            .background(.white)
+            .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.black, for: .navigationBar)
-            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbarBackground(.white, for: .navigationBar)
+            .toolbarColorScheme(.light, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
-                            .foregroundStyle(.white)
+                            .foregroundStyle(.black)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1344,7 +1395,7 @@ private struct DualGalleryView: View {
                         selecting.toggle()
                         if !selecting { selected = [] }
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.black)
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -1366,10 +1417,10 @@ private struct DualGalleryView: View {
                         }
                         .disabled(selected.isEmpty)
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.black)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 14)
-                    .background(.black.opacity(0.85))
+                    .background(.white.opacity(0.95))
                 }
             }
             .sheet(isPresented: Binding(
@@ -1383,7 +1434,7 @@ private struct DualGalleryView: View {
             .fullScreenCover(item: Binding(
                 get: { viewingIndex.map { GalleryIndex(value: $0) } },
                 set: { viewingIndex = $0?.value })) { item in
-                MediaViewerView(assets: assets, startIndex: item.value)
+                MediaViewerView(assets: displayed, startIndex: item.value)
             }
         }
     }
@@ -1581,7 +1632,7 @@ private struct MediaViewerView: View {
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.75))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.black)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 7)
                     .background(.black.opacity(0.45), in: Capsule())
@@ -2122,17 +2173,35 @@ private final class PipCompositor: NSObject, AVVideoCompositing {
 
 
 private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
-    private let completion: (UIImage?) -> Void
+    private let completion: (UIImage?, URL?) -> Void
+    private let liveURL: URL?
+    private var image: UIImage?
+    private var photoDone = false
+    private var liveDone: Bool
     private var retained: PhotoCaptureDelegate?
-    init(completion: @escaping (UIImage?) -> Void) {
+    init(liveURL: URL?, completion: @escaping (UIImage?, URL?) -> Void) {
+        self.liveURL = liveURL
         self.completion = completion
+        self.liveDone = liveURL == nil
         super.init()
         retained = self
     }
     func photoOutput(_ output: AVCapturePhotoOutput,
                      didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        let image = photo.fileDataRepresentation().flatMap(UIImage.init(data:))
-        completion(image)
+        image = photo.fileDataRepresentation().flatMap(UIImage.init(data:))
+        photoDone = true
+        finishIfReady()
+    }
+    func photoOutput(_ output: AVCapturePhotoOutput,
+                     didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
+                     duration: CMTime, photoDisplayTime: CMTime,
+                     resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        liveDone = true
+        finishIfReady()
+    }
+    private func finishIfReady() {
+        guard photoDone, liveDone else { return }
+        completion(image, liveURL)
         retained = nil
     }
 }
