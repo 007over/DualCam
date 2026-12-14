@@ -126,10 +126,12 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
 
     func toggleRecording() {
         if isRecording {
-            AudioServicesPlaySystemSound(1118)
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             backOutput.stopRecording()
             frontOutput.stopRecording()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                AudioServicesPlaySystemSound(1118)
+            }
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             return
         }
         savedMessage = false
