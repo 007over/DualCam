@@ -45,6 +45,9 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     private let frontPhotoOutput = AVCapturePhotoOutput()
     private var photoImages: [Bool: UIImage] = [:]
     private var pendingLiveURL: URL?
+    private var fakeLiveMovieURL: URL?
+    private var fakeLiveDone = false
+    private var fakeLiveDelegate: FakeLiveDelegate?
     private var photoMainIsBack = true
     var flashOn = false
     var pipEnabled = false
@@ -195,6 +198,36 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         let outputs: [(AVCapturePhotoOutput, Bool)] = pipEnabled
             ? [(backPhotoOutput, true), (frontPhotoOutput, false)]
             : [(mainIsBack ? backPhotoOutput : frontPhotoOutput, mainIsBack)]
+        let mainOutput = mainIsBack ? backPhotoOutput : frontPhotoOutput
+        if !pipEnabled, !mainOutput.isLivePhotoCaptureSupported, !isRecording {
+            let movieOutput = mainIsBack ? backOutput : frontOutput
+            if !movieOutput.isRecording {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("fakelive-\(UUID().uuidString).mov")
+                fakeLiveMovieURL = url
+                fakeLiveDone = false
+                let delegate = FakeLiveDelegate { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.fakeLiveDone = true
+                        self.fakeLiveDelegate = nil
+                        if !self.photoImages.isEmpty {
+                            self.saveCompositePhoto()
+                        }
+                    }
+                }
+                fakeLiveDelegate = delegate
+                movieOutput.startRecording(to: url, recordingDelegate: delegate)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                    self?.performPhotoCapture(outputs: outputs)
+                }
+                return
+            }
+        }
+        performPhotoCapture(outputs: outputs)
+    }
+
+    private func performPhotoCapture(outputs: [(AVCapturePhotoOutput, Bool)]) {
         for (output, isBack) in outputs {
             let settings = AVCapturePhotoSettings()
             if isBack && flashOn && output.supportedFlashModes.contains(.on) {
@@ -214,32 +247,103 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                     if let image { self.photoImages[isBack] = image }
                     if let live { self.pendingLiveURL = live }
                     if self.photoImages.count == (self.pipEnabled ? 2 : 1) {
-                        self.saveCompositePhoto()
+                        if let movieURL = self.fakeLiveMovieURL, !self.fakeLiveDone {
+                            let movieOutput = self.photoMainIsBack ? self.backOutput : self.frontOutput
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                                if movieOutput.isRecording { movieOutput.stopRecording() }
+                            }
+                            _ = movieURL
+                        } else {
+                            self.saveCompositePhoto()
+                        }
                     }
                 }
             })
         }
     }
 
+    private func saveSinglePhoto(data: Data, live: URL?) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+            guard status == .authorized || status == .limited else { return }
+            PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                request.addResource(with: .photo, data: data, options: nil)
+                if let live {
+                    request.addResource(with: .pairedVideo, fileURL: live, options: nil)
+                }
+            } completionHandler: { success, _ in
+                if let live { try? FileManager.default.removeItem(at: live) }
+                if success { DispatchQueue.main.async { self?.fetchLatestThumbnail() } }
+            }
+        }
+    }
+
+    private static func photoDataWithContentID(_ data: Data, uuid: String) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let type = CGImageSourceGetType(source) else { return nil }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, type, 1, nil) else { return nil }
+        var props = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any]) ?? [:]
+        var maker = (props[kCGImagePropertyMakerAppleDictionary as String] as? [String: Any]) ?? [:]
+        maker["17"] = uuid
+        props[kCGImagePropertyMakerAppleDictionary as String] = maker
+        CGImageDestinationAddImageFromSource(dest, source, 0, props as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
+    private static func exportMovieWithContentID(_ url: URL, to out: URL,
+                                                 uuid: String,
+                                                 completion: @escaping (Bool) -> Void) {
+        let asset = AVURLAsset(url: url)
+        guard let export = AVAssetExportSession(asset: asset,
+                                                presetName: AVAssetExportPresetPassthrough) else {
+            completion(false)
+            return
+        }
+        func item(_ key: String, _ value: Any) -> AVMetadataItem {
+            let meta = AVMutableMetadataItem()
+            meta.identifier = AVMetadataIdentifier(rawValue: "mdta/\(key)")
+            meta.keySpace = .quickTimeMetadata
+            meta.key = key as NSString
+            meta.value = value as? NSCopying & NSObjectProtocol
+            return meta
+        }
+        export.metadata = [
+            item("com.apple.quicktime.content.identifier", uuid),
+            item("com.apple.quicktime.still-image-time", 0),
+        ]
+        export.outputURL = out
+        export.outputFileType = .mov
+        export.exportAsynchronously {
+            DispatchQueue.main.async {
+                completion(export.status == .completed)
+            }
+        }
+    }
+
     private func saveCompositePhoto() {
         if !pipEnabled, let single = photoImages.values.first {
             photoImages = [:]
-            if let data = single.jpegData(compressionQuality: 0.92) {
-                let live = pendingLiveURL
+            if let rawData = single.jpegData(compressionQuality: 0.92) {
+                var data = rawData
+                var live = pendingLiveURL
                 pendingLiveURL = nil
-                PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
-                    guard status == .authorized || status == .limited else { return }
-                    PHPhotoLibrary.shared().performChanges {
-                        let request = PHAssetCreationRequest.forAsset()
-                        request.addResource(with: .photo, data: data, options: nil)
-                        if let live {
-                            request.addResource(with: .pairedVideo, fileURL: live, options: nil)
-                        }
-                    } completionHandler: { success, _ in
-                        if let live { try? FileManager.default.removeItem(at: live) }
-                        if success { DispatchQueue.main.async { self?.fetchLatestThumbnail() } }
+                if live == nil, let fake = fakeLiveMovieURL {
+                    let uuid = UUID().uuidString
+                    data = Self.photoDataWithContentID(rawData, uuid: uuid) ?? rawData
+                    let exported = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("livepair-\(UUID().uuidString).mov")
+                    fakeLiveMovieURL = nil
+                    fakeLiveDone = false
+                    Self.exportMovieWithContentID(fake, to: exported, uuid: uuid) { [weak self] ok in
+                        try? FileManager.default.removeItem(at: fake)
+                        self?.saveSinglePhoto(data: data, live: ok ? exported : nil)
                     }
+                    return
                 }
+                saveSinglePhoto(data: data, live: live)
+                return
             }
             return
         }
@@ -1685,8 +1789,10 @@ private struct MediaViewerView: View {
 
     private var chrome: some View {
         VStack(spacing: 0) {
+            // top gradient placeholder
             HStack {
                 chromeButton("chevron.left") { dismiss() }
+                    .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                 Spacer()
                 if let date = current?.creationDate {
                     VStack(spacing: 1) {
@@ -1696,10 +1802,10 @@ private struct MediaViewerView: View {
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.75))
                     }
-                    .foregroundStyle(.black)
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.65), radius: 5, y: 1)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 7)
-                    .background(.black.opacity(0.45), in: Capsule())
                 }
                 Spacer()
                 Color.clear.frame(width: 44, height: 44)
@@ -2238,6 +2344,17 @@ private final class PipCompositor: NSObject, AVVideoCompositing {
     func cancelAllPendingVideoCompositionRequests() {}
 }
 
+
+private final class FakeLiveDelegate: NSObject, AVCaptureFileOutputRecordingDelegate {
+    private let done: () -> Void
+    init(done: @escaping () -> Void) { self.done = done }
+    func fileOutput(_ output: AVCaptureFileOutput,
+                    didFinishRecordingTo outputFileURL: URL,
+                    from connections: [AVCaptureConnection],
+                    error: Error?) {
+        done()
+    }
+}
 
 private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
     private let completion: (UIImage?, URL?) -> Void
