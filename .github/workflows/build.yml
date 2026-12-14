@@ -1,0 +1,53 @@
+name: Build DualCam IPA
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate app icon
+        run: |
+          python3 - <<'PY'
+          import struct, zlib
+          W=H=1024
+          rows=[]
+          for y in range(H):
+              row=bytearray([0])
+              for x in range(W):
+                  r,g,b=18,18,22
+                  d1=((x-380)**2+(y-470)**2)**0.5
+                  d2=((x-680)**2+(y-330)**2)**0.5
+                  if d1<250: r,g,b=240,240,245
+                  if d1<160: r,g,b=30,30,40
+                  if d2<150: r,g,b=255,59,48
+                  if d2<95: r,g,b=255,120,110
+                  row+=bytes([r,g,b,255])
+              rows.append(bytes(row))
+          raw=b"".join(rows)
+          def chunk(t,data):
+              c=struct.pack(">I",len(data))+t+data
+              return c+struct.pack(">I",zlib.crc32(t+data)&0xffffffff)
+          png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",W,H,8,6,0,0,0))+chunk(b"IDAT",zlib.compress(raw))+chunk(b"IEND",b"")
+          open("DualCam/Assets.xcassets/AppIcon.appiconset/icon-1024.png","wb").write(png)
+          PY
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate project
+        run: xcodegen generate
+      - name: Build unsigned IPA
+        run: |
+          xcodebuild -project DualCam.xcodeproj -scheme DualCam -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/DualCam.app Payload/
+          zip -qry DualCam_unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DualCam-unsigned
+          path: DualCam_unsigned.ipa
+          retention-days: 14
