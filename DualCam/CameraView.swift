@@ -160,8 +160,11 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         swapEvents = []
         isRecording = true
-        backOutput.startRecording(to: backURL, recordingDelegate: self)
-        frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard let self, self.isRecording else { return }
+            self.backOutput.startRecording(to: backURL, recordingDelegate: self)
+            self.frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+        }
     }
 
     func applyQuality(maxDimension: Int32, fps: Double) {
@@ -2145,17 +2148,34 @@ private extension UIImage {
     }
 }
 
+private struct LivePhotoRepresentable: UIViewRepresentable {
+    let livePhoto: PHLivePhoto
+    func makeUIView(context: Context) -> PHLivePhotoView {
+        let view = PHLivePhotoView()
+        view.livePhoto = livePhoto
+        view.contentMode = .scaleAspectFit
+        return view
+    }
+    func updateUIView(_ view: PHLivePhotoView, context: Context) {
+        view.livePhoto = livePhoto
+    }
+}
+
 private struct PhotoPageView: View {
     let asset: PHAsset
     var onTap: () -> Void = {}
     @State private var image: UIImage?
+    @State private var livePhoto: PHLivePhoto?
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
 
     var body: some View {
         ZStack {
             Color.black
-            if let image {
+            if let livePhoto {
+                LivePhotoRepresentable(livePhoto: livePhoto)
+                    .onTapGesture { onTap() }
+            } else if let image {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
@@ -2177,6 +2197,20 @@ private struct PhotoPageView: View {
             }
         }
         .onAppear {
+            if asset.mediaSubtypes.contains(.photoLive) {
+                let liveOptions = PHLivePhotoRequestOptions()
+                liveOptions.deliveryMode = .highQualityFormat
+                liveOptions.isNetworkAccessAllowed = true
+                PHImageManager.default().requestLivePhoto(
+                    for: asset,
+                    targetSize: CGSize(width: 1200, height: 1800),
+                    contentMode: .aspectFit,
+                    options: liveOptions) { result, _ in
+                    if let result {
+                        DispatchQueue.main.async { livePhoto = result }
+                    }
+                }
+            }
             let options = PHImageRequestOptions()
             options.deliveryMode = .opportunistic
             options.isNetworkAccessAllowed = true
