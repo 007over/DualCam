@@ -629,21 +629,13 @@ private final class DualPreviewView: UIView {
     var pipFrame: CGRect = .zero {
         didSet { setNeedsLayout() }
     }
-
-    private var lastMainLayer: AVCaptureVideoPreviewLayer?
+    private var animatingSwap = false
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let swapped = lastMainLayer != nil && lastMainLayer !== mainLayer
-        lastMainLayer = mainLayer
+        guard !animatingSwap else { return }
         CATransaction.begin()
-        if swapped {
-            CATransaction.setAnimationDuration(0.35)
-            CATransaction.setAnimationTimingFunction(
-                CAMediaTimingFunction(name: .easeInEaseOut))
-        } else {
-            CATransaction.setDisableActions(true)
-        }
+        CATransaction.setDisableActions(true)
         mainLayer?.frame = bounds
         mainLayer?.cornerRadius = 0
         mainLayer?.borderWidth = 0
@@ -652,6 +644,32 @@ private final class DualPreviewView: UIView {
         pipLayer?.masksToBounds = true
         pipLayer?.borderWidth = 1
         pipLayer?.borderColor = UIColor.white.withAlphaComponent(0.7).cgColor
+        CATransaction.commit()
+    }
+
+    /// The main picture stays put; the PiP window grows to fill the
+    /// screen while the old main shrinks into the PiP frame.
+    func animateSwap(expanding: AVCaptureVideoPreviewLayer,
+                     shrinking: AVCaptureVideoPreviewLayer) {
+        animatingSwap = true
+        layer.addSublayer(expanding)
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.38)
+        CATransaction.setAnimationTimingFunction(
+            CAMediaTimingFunction(name: .easeInEaseOut))
+        CATransaction.setCompletionBlock { [weak self] in
+            self?.animatingSwap = false
+            self?.setNeedsLayout()
+            self?.layoutIfNeeded()
+        }
+        expanding.frame = bounds
+        expanding.cornerRadius = 0
+        expanding.borderWidth = 0
+        shrinking.frame = pipFrame
+        shrinking.cornerRadius = 18
+        shrinking.masksToBounds = true
+        shrinking.borderWidth = 1
+        shrinking.borderColor = UIColor.white.withAlphaComponent(0.7).cgColor
         CATransaction.commit()
     }
 }
@@ -670,13 +688,20 @@ private struct DualPreview: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: DualPreviewView, context: Context) {
-        uiView.mainLayer = mainIsBack ? model.backPreviewLayer : model.frontPreviewLayer
-        uiView.pipLayer = mainIsBack ? model.frontPreviewLayer : model.backPreviewLayer
-        if let pip = uiView.pipLayer, uiView.layer.sublayers?.last !== pip {
-            uiView.layer.addSublayer(pip)
-        }
+        let newMain = mainIsBack ? model.backPreviewLayer : model.frontPreviewLayer
+        let newPip = mainIsBack ? model.frontPreviewLayer : model.backPreviewLayer
+        let swapped = uiView.mainLayer != nil && uiView.mainLayer !== newMain
+        uiView.mainLayer = newMain
+        uiView.pipLayer = newPip
         uiView.pipFrame = pipFrame
-        uiView.setNeedsLayout()
+        if swapped {
+            uiView.animateSwap(expanding: newMain, shrinking: newPip)
+        } else {
+            if uiView.layer.sublayers?.last !== newPip {
+                uiView.layer.addSublayer(newPip)
+            }
+            uiView.setNeedsLayout()
+        }
     }
 }
 
@@ -687,8 +712,7 @@ private struct DualPreview: UIViewRepresentable {
 /// the stock Camera app — but the shooting experience matches.
 struct CameraView: View {
     @StateObject private var model = DualCameraModel()
-    @State private var pipCorner: PipCorner = .topTrailing
-    @State private var pipDrag: CGSize = .zero
+    @State private var pipCenter: CGPoint?
     @State private var zoom: CGFloat = 1
     @State private var zoomBase: CGFloat = 1
     @State private var recordStart: Date?
@@ -750,13 +774,17 @@ struct CameraView: View {
                     .frame(width: pipFrame.width, height: pipFrame.height)
                     .contentShape(Rectangle())
                     .position(x: pipFrame.midX, y: pipFrame.midY)
-                    .gesture(DragGesture()
-                        .onChanged { pipDrag = $0.translation }
-                        .onEnded { value in
-                            let center = CGPoint(x: pipFrame.midX + value.translation.width,
-                                                 y: pipFrame.midY + value.translation.height)
-                            pipCorner = corner(for: center, in: geo.size)
-                            pipDrag = .zero
+                    .onTapGesture {
+                        mainIsBack.toggle()
+                        model.noteSwap(mainIsBack: mainIsBack)
+                    }
+                    .gesture(DragGesture(minimumDistance: 8)
+                        .onChanged { value in
+                            pipCenter = CGPoint(
+                                x: min(max(value.location.x, pipFrame.width / 2 + 8),
+                                       geo.size.width - pipFrame.width / 2 - 8),
+                                y: min(max(value.location.y, pipFrame.height / 2 + 60),
+                                       geo.size.height - pipFrame.height / 2 - 190))
                         })
                 VStack(spacing: 0) {
                     topBar
@@ -827,29 +855,10 @@ struct CameraView: View {
     }
 
     private func pipFrame(in size: CGSize, width: CGFloat, height: CGFloat) -> CGRect {
-        let margin: CGFloat = 16
-        let top: CGFloat = 72
-        let bottom = size.height - height - 210
-        let x: CGFloat
-        let y: CGFloat
-        switch pipCorner {
-        case .topLeading: x = margin; y = top
-        case .topTrailing: x = size.width - width - margin; y = top
-        case .bottomLeading: x = margin; y = bottom
-        case .bottomTrailing: x = size.width - width - margin; y = bottom
-        }
-        return CGRect(x: x + pipDrag.width, y: y + pipDrag.height, width: width, height: height)
-    }
-
-    private func corner(for center: CGPoint, in size: CGSize) -> PipCorner {
-        let leading = center.x < size.width / 2
-        let top = center.y < size.height / 2
-        switch (leading, top) {
-        case (true, true): return .topLeading
-        case (false, true): return .topTrailing
-        case (true, false): return .bottomLeading
-        case (false, false): return .bottomTrailing
-        }
+        let center = pipCenter ?? CGPoint(x: size.width - width / 2 - 16,
+                                          y: 72 + height / 2)
+        return CGRect(x: center.x - width / 2, y: center.y - height / 2,
+                      width: width, height: height)
     }
 
     private var topBar: some View {
