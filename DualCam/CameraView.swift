@@ -467,7 +467,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     /// 30 fps. Must be set before the device input joins the session.
     private func pickFormat(for device: AVCaptureDevice, maxDimension: Int32) {
         let candidates = device.formats.filter { format in
-            if pipEnabled { guard format.isMultiCamSupported else { return false } }
+            guard format.isMultiCamSupported else { return false }
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width <= maxDimension, dims.height <= maxDimension else { return false }
             return format.videoSupportedFrameRateRanges.contains {
@@ -1275,13 +1275,13 @@ private struct GalleryThumb: View {
     let asset: PHAsset
     @State private var image: UIImage?
     var body: some View {
-        Group {
-            if let image {
-                Image(uiImage: image).resizable().scaledToFill()
-            } else {
-                Color.gray.opacity(0.18)
+        Color.gray.opacity(0.18)
+            .overlay {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                }
             }
-        }
+            .clipped()
         .onAppear {
             guard image == nil else { return }
             let options = PHImageRequestOptions()
@@ -1755,7 +1755,9 @@ private struct MediaViewerView: View {
     }
 
     private func loadThumbnails() {
-        for asset in assets where thumbnails[asset.localIdentifier] == nil {
+        let lo = max(0, index - 30)
+        let hi = min(assets.count, index + 31)
+        for asset in assets[lo..<hi] where thumbnails[asset.localIdentifier] == nil {
             PHImageManager.default().requestImage(
                 for: asset,
                 targetSize: CGSize(width: 120, height: 120),
