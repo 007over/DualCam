@@ -41,6 +41,11 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     private let sessionQueue = DispatchQueue(label: "dualcam.session")
     private let backOutput = AVCaptureMovieFileOutput()
     private let frontOutput = AVCaptureMovieFileOutput()
+    private let backPhotoOutput = AVCapturePhotoOutput()
+    private let frontPhotoOutput = AVCapturePhotoOutput()
+    private var photoImages: [Bool: UIImage] = [:]
+    private var photoMainIsBack = true
+    var flashOn = false
     private var configured = false
     private var finishingOutputs = 0
     private var backDeviceRef: AVCaptureDevice?
@@ -157,6 +162,66 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    func capturePhoto(mainIsBack: Bool) {
+        photoImages = [:]
+        photoMainIsBack = mainIsBack
+        AudioServicesPlaySystemSound(1108)
+        for (output, isBack) in [(backPhotoOutput, true), (frontPhotoOutput, false)] {
+            let settings = AVCapturePhotoSettings()
+            if isBack && flashOn && output.supportedFlashModes.contains(.on) {
+                settings.flashMode = .on
+            }
+            output.capturePhoto(with: settings, delegate: PhotoCaptureDelegate { [weak self] image in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if let image { self.photoImages[isBack] = image }
+                    if self.photoImages.count == 2 {
+                        self.saveCompositePhoto()
+                    }
+                }
+            })
+        }
+    }
+
+    private func saveCompositePhoto() {
+        guard let back = photoImages[true], let front = photoImages[false] else { return }
+        photoImages = [:]
+        let main = photoMainIsBack ? back : front
+        let pip = photoMainIsBack ? front : back
+        let size = CGSize(width: 1080, height: 1920)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let composite = renderer.image { _ in
+            Self.drawAspectFill(main, in: CGRect(origin: .zero, size: size))
+            let pipWidth: CGFloat = 300
+            let pipRect = CGRect(x: size.width - pipWidth - 36, y: 36,
+                                 width: pipWidth, height: pipWidth * 16 / 9)
+            let path = UIBezierPath(roundedRect: pipRect, cornerRadius: 36)
+            path.addClip()
+            Self.drawAspectFill(pip, in: pipRect)
+        }
+        guard let data = composite.jpegData(compressionQuality: 0.92) else { return }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+            guard status == .authorized || status == .limited else { return }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+            } completionHandler: { success, _ in
+                if success {
+                    DispatchQueue.main.async {
+                        self?.savedMessage = true
+                        self?.fetchLatestThumbnail()
+                    }
+                }
+            }
+        }
+    }
+
+    private static func drawAspectFill(_ image: UIImage, in rect: CGRect) {
+        let scale = max(rect.width / image.size.width, rect.height / image.size.height)
+        let w = image.size.width * scale
+        let h = image.size.height * scale
+        image.draw(in: CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h))
+    }
+
     func focus(at point: CGPoint) {
         guard let device = backDeviceRef else { return }
         sessionQueue.async {
@@ -254,7 +319,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         guard let backInput = try? AVCaptureDeviceInput(device: backDevice),
               let frontInput = try? AVCaptureDeviceInput(device: frontDevice),
               session.canAddInput(backInput), session.canAddInput(frontInput),
-              session.canAddOutput(backOutput), session.canAddOutput(frontOutput)
+              session.canAddOutput(backOutput), session.canAddOutput(frontOutput),
+              session.canAddOutput(backPhotoOutput), session.canAddOutput(frontPhotoOutput)
         else {
             session.commitConfiguration()
             return false
@@ -263,6 +329,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         session.addInputWithNoConnections(frontInput)
         session.addOutputWithNoConnections(backOutput)
         session.addOutputWithNoConnections(frontOutput)
+        session.addOutputWithNoConnections(backPhotoOutput)
+        session.addOutputWithNoConnections(frontPhotoOutput)
 
         guard let backPort = backInput.ports(for: .video,
                                              sourceDeviceType: backDevice.deviceType,
@@ -284,6 +352,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             backConnections.append(c)
         } else { wired = false }
         wired = addPreviewConnection(port: frontPort, to: frontPreviewLayer, mirrored: true) != nil && wired
+        if let c = addConnection(port: backPort, to: backPhotoOutput, mirrored: false) {
+            backConnections.append(c)
+        } else { wired = false }
+        wired = addConnection(port: frontPort, to: frontPhotoOutput, mirrored: true) != nil && wired
 
         // Audio goes on the rear video only; one microphone input cannot be
         // fanned out to both movie outputs reliably across devices.
@@ -303,7 +375,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     @discardableResult
-    private func addConnection(port: AVCaptureInput.Port, to output: AVCaptureMovieFileOutput, mirrored: Bool) -> AVCaptureConnection? {
+    private func addConnection(port: AVCaptureInput.Port, to output: AVCaptureOutput, mirrored: Bool) -> AVCaptureConnection? {
         let connection = AVCaptureConnection(inputPorts: [port], output: output)
         if connection.isVideoOrientationSupported {
             connection.videoOrientation = .portrait
@@ -623,6 +695,10 @@ struct CameraView: View {
     @State private var mainIsBack = true
     @State private var showGallery = false
     @State private var torchOn = false
+    @State private var isPhotoMode = false
+    @State private var showGrid = false
+    @State private var timerSeconds = 0
+    @State private var countdown: Int?
 
     var body: some View {
         GeometryReader { geo in
@@ -655,6 +731,17 @@ struct CameraView: View {
                         .strokeBorder(.yellow, lineWidth: 1.5)
                         .frame(width: 72, height: 72)
                         .position(focusPoint)
+                }
+                if showGrid {
+                    GridOverlay()
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+                if let countdown {
+                    Text("\(countdown)")
+                        .font(.system(size: 96, weight: .bold))
+                        .foregroundStyle(.white)
+                        .shadow(radius: 8)
                 }
                 // Draggable PiP window.
                 Color.clear
@@ -712,6 +799,29 @@ struct CameraView: View {
         .fullScreenCover(isPresented: $showGallery) {
             DualGalleryView()
         }
+    }
+
+    private func captureWithTimer() {
+        model.flashOn = torchOn
+        guard timerSeconds > 0 else {
+            model.capturePhoto(mainIsBack: mainIsBack)
+            return
+        }
+        countdown = timerSeconds
+        func tick() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                guard let current = countdown else { return }
+                if current <= 1 {
+                    countdown = nil
+                    model.capturePhoto(mainIsBack: mainIsBack)
+                } else {
+                    countdown = current - 1
+                    AudioServicesPlaySystemSound(1057)
+                    tick()
+                }
+            }
+        }
+        tick()
     }
 
     private func pipFrame(in size: CGSize, width: CGFloat, height: CGFloat) -> CGRect {
@@ -776,7 +886,25 @@ struct CameraView: View {
                 .background(.black.opacity(0.45), in: Capsule())
             }
             Spacer()
-            Color.clear.frame(width: 40, height: 40)
+            Button {
+                timerSeconds = timerSeconds == 0 ? 3 : (timerSeconds == 3 ? 10 : 0)
+            } label: {
+                HStack(spacing: 2) {
+                    Image(systemName: "timer")
+                    if timerSeconds > 0 {
+                        Text("\(timerSeconds)s").font(.caption.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(timerSeconds > 0 ? .yellow : .white.opacity(0.85))
+                .frame(height: 40)
+            }
+            Button {
+                showGrid.toggle()
+            } label: {
+                Image(systemName: "grid")
+                    .foregroundStyle(showGrid ? .yellow : .white.opacity(0.85))
+                    .frame(width: 40, height: 40)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.top, 56)
@@ -805,7 +933,11 @@ struct CameraView: View {
         HStack(spacing: 26) {
             ForEach([L("Slow Motion"), L("Video"), L("Photo"), L("Portrait")], id: \.self) { mode in
                 Button {
-                    if mode != L("Video") {
+                    if mode == L("Video") {
+                        isPhotoMode = false
+                    } else if mode == L("Photo") {
+                        isPhotoMode = true
+                    } else {
                         showModeToast = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
                             showModeToast = false
@@ -814,7 +946,8 @@ struct CameraView: View {
                 } label: {
                     Text(mode.uppercased())
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(mode == L("Video") ? .yellow : .white.opacity(0.75))
+                        .foregroundStyle((isPhotoMode ? mode == L("Photo") : mode == L("Video"))
+                                         ? .yellow : .white.opacity(0.75))
                 }
             }
         }
@@ -844,14 +977,18 @@ struct CameraView: View {
             }
             Spacer()
             Button {
-                model.toggleRecording()
+                if isPhotoMode {
+                    captureWithTimer()
+                } else {
+                    model.toggleRecording()
+                }
             } label: {
                 ZStack {
                     Circle()
                         .strokeBorder(.white, lineWidth: 5)
                         .frame(width: 76, height: 76)
                     RoundedRectangle(cornerRadius: model.isRecording ? 7 : 33, style: .continuous)
-                        .fill(.red)
+                        .fill(isPhotoMode ? .white : .red)
                         .frame(width: model.isRecording ? 34 : 66,
                                height: model.isRecording ? 34 : 66)
                 }
@@ -1114,4 +1251,40 @@ private final class PipCompositor: NSObject, AVVideoCompositing {
     }
 
     func cancelAllPendingVideoCompositionRequests() {}
+}
+
+
+private final class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
+    private let completion: (UIImage?) -> Void
+    private var retained: PhotoCaptureDelegate?
+    init(completion: @escaping (UIImage?) -> Void) {
+        self.completion = completion
+        super.init()
+        retained = self
+    }
+    func photoOutput(_ output: AVCapturePhotoOutput,
+                     didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        let image = photo.fileDataRepresentation().flatMap(UIImage.init(data:))
+        completion(image)
+        retained = nil
+    }
+}
+
+
+private struct GridOverlay: View {
+    var body: some View {
+        GeometryReader { geo in
+            Path { path in
+                for i in 1...2 {
+                    let x = geo.size.width * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: x, y: 0))
+                    path.addLine(to: CGPoint(x: x, y: geo.size.height))
+                    let y = geo.size.height * CGFloat(i) / 3
+                    path.move(to: CGPoint(x: 0, y: y))
+                    path.addLine(to: CGPoint(x: geo.size.width, y: y))
+                }
+            }
+            .stroke(.white.opacity(0.35), lineWidth: 0.5)
+        }
+    }
 }
