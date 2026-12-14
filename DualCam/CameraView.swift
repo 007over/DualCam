@@ -731,6 +731,7 @@ struct CameraView: View {
     @State private var showGrid = false
     @State private var timerSeconds = 0
     @State private var countdown: Int?
+    @State private var showControls = false
 
     var body: some View {
         GeometryReader { geo in
@@ -789,7 +790,7 @@ struct CameraView: View {
                             pipCenter = CGPoint(
                                 x: min(max(value.location.x, pipFrame.width / 2 + 8),
                                        geo.size.width - pipFrame.width / 2 - 8),
-                                y: min(max(value.location.y, pipFrame.height / 2 + 60),
+                                y: min(max(value.location.y, pipFrame.height / 2 + 116),
                                        geo.size.height - pipFrame.height / 2 - 190))
                         })
                 VStack(spacing: 0) {
@@ -814,9 +815,13 @@ struct CameraView: View {
                             .padding(.horizontal, 24)
                             .padding(.bottom, 12)
                     }
-                    zoomPills
-                    modeStrip
-                    controls
+                    VStack(spacing: 0) {
+                        zoomPills
+                        modeStrip
+                        controls
+                    }
+                    .padding(.top, 14)
+                    .background(.black.opacity(0.45))
                 }
             }
             .background(.black)
@@ -862,69 +867,92 @@ struct CameraView: View {
 
     private func pipFrame(in size: CGSize, width: CGFloat, height: CGFloat) -> CGRect {
         let center = pipCenter ?? CGPoint(x: size.width - width / 2 - 16,
-                                          y: 72 + height / 2)
+                                          y: 124 + height / 2)
         return CGRect(x: center.x - width / 2, y: center.y - height / 2,
                       width: width, height: height)
     }
 
     private var topBar: some View {
-        HStack {
-            Button {
-                torchOn.toggle()
-                model.setTorch(on: torchOn)
-            } label: {
-                Image(systemName: torchOn ? "bolt.fill" : "bolt.slash.fill")
-                    .foregroundStyle(torchOn ? .yellow : .white.opacity(0.85))
-                    .frame(width: 40, height: 40)
-            }
-            Spacer()
-            if model.isRecording, let recordStart {
-                TimelineView(.periodic(from: recordStart, by: 1)) { context in
-                    let elapsed = Int(context.date.timeIntervalSince(recordStart))
+        VStack(spacing: 0) {
+            HStack {
+                Button {
+                    torchOn.toggle()
+                    model.setTorch(on: torchOn)
+                    model.flashOn = torchOn
+                } label: {
+                    Image(systemName: torchOn ? "bolt.fill" : "bolt.slash.fill")
+                        .foregroundStyle(torchOn ? .yellow : .white.opacity(0.9))
+                        .frame(width: 44, height: 44)
+                }
+                Spacer()
+                if model.isRecording, let recordStart {
+                    TimelineView(.periodic(from: recordStart, by: 1)) { context in
+                        let elapsed = Int(context.date.timeIntervalSince(recordStart))
+                        HStack(spacing: 6) {
+                            Circle().fill(.red).frame(width: 8, height: 8)
+                            Text(String(format: "%02d:%02d", elapsed / 60, elapsed % 60))
+                                .font(.callout.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.45), in: Capsule())
+                    }
+                } else if model.isComposing {
                     HStack(spacing: 6) {
-                        Circle().fill(.red).frame(width: 8, height: 8)
-                        Text(String(format: "%02d:%02d", elapsed / 60, elapsed % 60))
-                            .font(.callout.monospacedDigit().weight(.semibold))
+                        ProgressView().tint(.white)
+                        Text(L("Composing…"))
+                            .font(.caption)
                             .foregroundStyle(.white)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(.black.opacity(0.45), in: Capsule())
-                }
-            } else if model.isComposing {
-                HStack(spacing: 6) {
-                    ProgressView().tint(.white)
-                    Text(L("Composing…"))
-                        .font(.caption)
-                        .foregroundStyle(.white)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.black.opacity(0.45), in: Capsule())
-            }
-            Spacer()
-            Button {
-                timerSeconds = timerSeconds == 0 ? 3 : (timerSeconds == 3 ? 10 : 0)
-            } label: {
-                HStack(spacing: 2) {
-                    Image(systemName: "timer")
-                    if timerSeconds > 0 {
-                        Text("\(timerSeconds)s").font(.caption.weight(.semibold))
+                } else {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            showControls.toggle()
+                        }
+                    } label: {
+                        Image(systemName: showControls ? "chevron.down" : "chevron.up")
+                            .font(.headline)
+                            .foregroundStyle(.white.opacity(0.9))
+                            .frame(width: 44, height: 44)
                     }
                 }
-                .foregroundStyle(timerSeconds > 0 ? .yellow : .white.opacity(0.85))
-                .frame(height: 40)
+                Spacer()
+                Color.clear.frame(width: 44, height: 44)
             }
-            Button {
-                showGrid.toggle()
-            } label: {
-                Image(systemName: "grid")
-                    .foregroundStyle(showGrid ? .yellow : .white.opacity(0.85))
-                    .frame(width: 40, height: 40)
+            .padding(.horizontal, 12)
+            .padding(.top, 52)
+            if showControls && !model.isRecording {
+                HStack(spacing: 36) {
+                    Button {
+                        timerSeconds = timerSeconds == 0 ? 3 : (timerSeconds == 3 ? 10 : 0)
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: "timer")
+                            Text(timerSeconds == 0 ? L("Off") : "\(timerSeconds)s")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(timerSeconds > 0 ? .yellow : .white.opacity(0.9))
+                    }
+                    Button {
+                        showGrid.toggle()
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: "grid")
+                            Text(showGrid ? L("On") : L("Off"))
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(showGrid ? .yellow : .white.opacity(0.9))
+                    }
+                }
+                .padding(.vertical, 10)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.top, 56)
+        .background(.black.opacity(0.45))
     }
 
     private var zoomPills: some View {

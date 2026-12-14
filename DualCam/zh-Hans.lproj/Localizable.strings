@@ -15,3 +15,5 @@
 "Could not find both front and rear cameras." = "找不到前后摄像头。";
 "Could not configure the dual camera session." = "双摄会话配置失败。";
 "Photo library access was denied; the recording was not saved." = "相册权限被拒绝，录像未保存。";
+"Off" = "关";
+"On" = "开";
