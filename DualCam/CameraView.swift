@@ -926,56 +926,61 @@ struct CameraView: View {
     }
 
     private var formatPicker: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 14) {
             HStack {
+                Text(L("Format"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                Spacer()
                 Button {
                     showFormat = false
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.headline)
-                        .foregroundStyle(.white)
-                        .frame(width: 40, height: 40)
-                        .background(.white.opacity(0.12), in: Circle())
+                    Image(systemName: "chevron.down")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .frame(width: 36, height: 36)
                 }
-                Spacer()
-                Text(L("Format"))
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                Spacer()
-                Color.clear.frame(width: 40, height: 40)
             }
-            HStack(spacing: 28) {
+            HStack(spacing: 10) {
                 Text(L("Resolution"))
-                    .font(.subheadline)
+                    .font(.caption)
                     .foregroundStyle(.white.opacity(0.7))
-                    .frame(width: 64, alignment: .leading)
+                    .frame(width: 52, alignment: .leading)
                 ForEach([false, true], id: \.self) { option in
                     Button {
                         is4K = option
                         if !option && fps == 24 { fps = 30 }
                         applyFormat()
                     } label: {
-                        Text((is4K == option ? "• " : "") + (option ? "4K" : L("HD")))
-                            .font(.title3.weight(.semibold))
+                        Text(option ? "4K" : L("HD"))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(is4K == option ? .yellow : .white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 8)
+                            .background(is4K == option ? .white.opacity(0.18) : .white.opacity(0.08),
+                                        in: Capsule())
                     }
                 }
                 Spacer()
             }
-            HStack(spacing: 28) {
+            HStack(spacing: 10) {
                 Text(L("Frame Rate"))
-                    .font(.subheadline)
+                    .font(.caption)
                     .foregroundStyle(.white.opacity(0.7))
-                    .frame(width: 64, alignment: .leading)
+                    .frame(width: 52, alignment: .leading)
                 ForEach([24, 30, 60, 120], id: \.self) { option in
                     Button {
                         fps = option
                         if option == 24 { is4K = true }
                         applyFormat()
                     } label: {
-                        Text((fps == option ? "• " : "") + "\(option)")
-                            .font(.title3.weight(.semibold))
+                        Text("\(option)")
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(fps == option ? .yellow : .white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(fps == option ? .white.opacity(0.18) : .white.opacity(0.08),
+                                        in: Capsule())
                     }
                 }
                 Spacer()
@@ -984,13 +989,14 @@ struct CameraView: View {
                 Text(L("Dual capture may step down to fit the hardware budget."))
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.6))
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(20)
-        .padding(.bottom, 24)
-        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .padding(.horizontal, 10)
-        .padding(.bottom, 10)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
     }
 
     private func captureWithTimer() {
