@@ -1260,6 +1260,9 @@ private struct DualGalleryView: View {
     @State private var viewingIndex: Int?
     @AppStorage("dualcam.galleryColumns") private var columns = 3
     @State private var pinchBase = 3
+    @State private var selecting = false
+    @State private var selected: Set<String> = []
+    @State private var shareItems: [Any]?
 
     var body: some View {
         NavigationStack {
@@ -1268,7 +1271,17 @@ private struct DualGalleryView: View {
                                          count: min(max(columns, 2), 6)),
                           spacing: 2) {
                     ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { index, asset in
-                        Button { viewingIndex = index } label: {
+                        Button {
+                            if selecting {
+                                if selected.contains(asset.localIdentifier) {
+                                    selected.remove(asset.localIdentifier)
+                                } else {
+                                    selected.insert(asset.localIdentifier)
+                                }
+                            } else {
+                                viewingIndex = index
+                            }
+                        } label: {
                             ZStack(alignment: .bottomTrailing) {
                                 if let image = thumbnails[asset.localIdentifier] {
                                     Image(uiImage: image)
@@ -1289,6 +1302,19 @@ private struct DualGalleryView: View {
                             }
                             .aspectRatio(1, contentMode: .fill)
                             .clipped()
+                            .overlay(alignment: .bottomTrailing) {
+                                if selecting {
+                                    Image(systemName: selected.contains(asset.localIdentifier)
+                                          ? "checkmark.circle.fill" : "circle")
+                                        .font(.title3)
+                                        .foregroundStyle(selected.contains(asset.localIdentifier)
+                                                         ? .yellow : .white.opacity(0.85))
+                                        .shadow(radius: 2)
+                                        .padding(5)
+                                }
+                            }
+                            .opacity(selecting && !selected.isEmpty
+                                     && !selected.contains(asset.localIdentifier) ? 0.65 : 1)
                         }
                     }
                 }
@@ -1305,9 +1331,52 @@ private struct DualGalleryView: View {
             .toolbarBackground(.black, for: .navigationBar)
             .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .foregroundStyle(.white)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(L("Done")) { dismiss() }
-                        .foregroundStyle(.white)
+                    Button(selecting ? L("Cancel") : L("Select")) {
+                        selecting.toggle()
+                        if !selecting { selected = [] }
+                    }
+                    .foregroundStyle(.white)
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if selecting {
+                    HStack {
+                        Button { shareSelected() } label: {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.title3)
+                        }
+                        .disabled(selected.isEmpty)
+                        Spacer()
+                        Text(selected.isEmpty ? L("Select Items")
+                             : String(format: L("%d Selected"), selected.count))
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button { deleteSelected() } label: {
+                            Image(systemName: "trash")
+                                .font(.title3)
+                        }
+                        .disabled(selected.isEmpty)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 14)
+                    .background(.black.opacity(0.85))
+                }
+            }
+            .sheet(isPresented: Binding(
+                get: { shareItems != nil },
+                set: { if !$0 { shareItems = nil } })) {
+                if let shareItems {
+                    ShareSheet(items: shareItems)
                 }
             }
             .onAppear(perform: load)
@@ -1316,6 +1385,55 @@ private struct DualGalleryView: View {
                 set: { viewingIndex = $0?.value })) { item in
                 MediaViewerView(assets: assets, startIndex: item.value)
             }
+        }
+    }
+
+    private func deleteSelected() {
+        let targets = assets.filter { selected.contains($0.localIdentifier) }
+        guard !targets.isEmpty else { return }
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(targets as NSArray)
+        } completionHandler: { success, _ in
+            guard success else { return }
+            DispatchQueue.main.async {
+                assets.removeAll { selected.contains($0.localIdentifier) }
+                selected = []
+                selecting = false
+            }
+        }
+    }
+
+    private func shareSelected() {
+        let targets = assets.filter { selected.contains($0.localIdentifier) }
+        guard !targets.isEmpty else { return }
+        var items: [Any] = []
+        let group = DispatchGroup()
+        for asset in targets {
+            group.enter()
+            if asset.mediaType == .video {
+                let options = PHVideoRequestOptions()
+                options.isNetworkAccessAllowed = true
+                PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+                    if let url = (avAsset as? AVURLAsset)?.url { items.append(url) }
+                    group.leave()
+                }
+            } else {
+                let options = PHImageRequestOptions()
+                options.deliveryMode = .highQualityFormat
+                options.isNetworkAccessAllowed = true
+                PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: PHImageManagerMaximumSize,
+                    contentMode: .aspectFit,
+                    options: options) { image, info in
+                    let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    if let image, !degraded { items.append(image) }
+                    if !degraded { group.leave() }
+                }
+            }
+        }
+        group.notify(queue: .main) {
+            if !items.isEmpty { shareItems = items }
         }
     }
 
@@ -1372,7 +1490,7 @@ private struct MediaViewerView: View {
     @State private var showInfo = false
     @State private var shareItems: [Any]?
     @State private var thumbnails: [String: UIImage] = [:]
-    @State private var favoriteTick = 0
+    @State private var isFavorite = false
     @Environment(\.dismiss) private var dismiss
 
     init(assets: [PHAsset], startIndex: Int) {
@@ -1424,7 +1542,13 @@ private struct MediaViewerView: View {
             }
         }
         .statusBarHidden(immersive)
-        .onAppear(perform: loadThumbnails)
+        .onAppear {
+            loadThumbnails()
+            isFavorite = current?.isFavorite ?? false
+        }
+        .onChange(of: index) { _ in
+            isFavorite = current?.isFavorite ?? false
+        }
         .sheet(isPresented: $editing) {
             if let current {
                 PhotoEditorView(asset: current)
@@ -1474,7 +1598,7 @@ private struct MediaViewerView: View {
                 chromeButton("square.and.arrow.up") { shareCurrent() }
                 Spacer()
                 HStack(spacing: 34) {
-                    chromeButton(current?.isFavorite == true ? "heart.fill" : "heart") {
+                    chromeButton(isFavorite ? "heart.fill" : "heart") {
                         toggleFavorite()
                     }
                     chromeButton("info.circle") { showInfo = true }
@@ -1492,7 +1616,6 @@ private struct MediaViewerView: View {
             .padding(.top, 12)
             .padding(.bottom, 26)
         }
-        .id(favoriteTick)
     }
 
     private func chromeButton(_ icon: String, action: @escaping () -> Void) -> some View {
@@ -1590,11 +1713,13 @@ private struct MediaViewerView: View {
 
     private func toggleFavorite() {
         guard let current else { return }
+        let target = !isFavorite
+        isFavorite = target
         PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest(for: current).isFavorite = !current.isFavorite
+            PHAssetChangeRequest(for: current).isFavorite = target
         } completionHandler: { success, _ in
-            if success {
-                DispatchQueue.main.async { favoriteTick += 1 }
+            if !success {
+                DispatchQueue.main.async { isFavorite = !target }
             }
         }
     }

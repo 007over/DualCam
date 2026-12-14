@@ -38,3 +38,6 @@
 "Date" = "日期";
 "Dimensions" = "尺寸";
 "Duration" = "时长";
+"Select" = "选择";
+"Select Items" = "选择项目";
+"%d Selected" = "已选 %d 项";
