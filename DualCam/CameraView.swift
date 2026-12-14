@@ -393,6 +393,12 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         session.addOutputWithNoConnections(frontOutput)
         session.addOutputWithNoConnections(backPhotoOutput)
         session.addOutputWithNoConnections(frontPhotoOutput)
+        if backPhotoOutput.isLivePhotoCaptureSupported {
+            backPhotoOutput.isLivePhotoCaptureEnabled = true
+        }
+        if frontPhotoOutput.isLivePhotoCaptureSupported {
+            frontPhotoOutput.isLivePhotoCaptureEnabled = true
+        }
 
         guard let backPort = backInput.ports(for: .video,
                                              sourceDeviceType: backDevice.deviceType,
@@ -1736,7 +1742,9 @@ private struct MediaViewerView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
-                    ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { page, asset in
+                    ForEach(Array(assets.enumerated())
+                        .filter { abs($0.offset - index) <= 30 },
+                        id: \.element.localIdentifier) { page, asset in
                         Button {
                             withAnimation { index = page }
                         } label: {
@@ -2058,15 +2066,14 @@ private struct PhotoPageView: View {
         }
         .onAppear {
             let options = PHImageRequestOptions()
-            options.deliveryMode = .highQualityFormat
+            options.deliveryMode = .opportunistic
             options.isNetworkAccessAllowed = true
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: 1600, height: 2400),
+                targetSize: CGSize(width: 1200, height: 1800),
                 contentMode: .aspectFit,
-                options: options) { result, info in
-                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                if let result, !degraded {
+                options: options) { result, _ in
+                if let result {
                     DispatchQueue.main.async { image = result }
                 }
             }
