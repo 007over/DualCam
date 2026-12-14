@@ -1392,7 +1392,7 @@ private struct MediaViewerView: View {
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .offset(y: dragOffset)
-            .opacity(1 - min(abs(dragOffset) / 500, 0.6))
+            .opacity(Double(1 - min(abs(dragOffset) / CGFloat(500), CGFloat(0.6))))
             .simultaneousGesture(DragGesture(minimumDistance: 24)
                 .onChanged { value in
                     if value.translation.height > 0,
