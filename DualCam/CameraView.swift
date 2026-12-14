@@ -13,6 +13,7 @@
 //  videos in Photos (audio is recorded on the rear video).
 //
 
+import AudioToolbox
 import AVFoundation
 import AVKit
 import Photos
@@ -120,6 +121,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
 
     func toggleRecording() {
         if isRecording {
+            AudioServicesPlaySystemSound(1118)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             backOutput.stopRecording()
             frontOutput.stopRecording()
             return
@@ -135,10 +138,23 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         finishedURLs = [:]
         recordingMainIsBack = mainIsBack
         recordingStart = Date()
+        AudioServicesPlaySystemSound(1117)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         swapEvents = []
         isRecording = true
         backOutput.startRecording(to: backURL, recordingDelegate: self)
         frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+    }
+
+    func setTorch(on: Bool) {
+        guard let device = backDeviceRef, device.hasTorch else { return }
+        sessionQueue.async {
+            do {
+                try device.lockForConfiguration()
+                device.torchMode = on ? .on : .off
+                device.unlockForConfiguration()
+            } catch {}
+        }
     }
 
     func focus(at point: CGPoint) {
@@ -555,6 +571,8 @@ private final class DualPreviewView: UIView {
             CATransaction.setDisableActions(true)
         }
         mainLayer?.frame = bounds
+        mainLayer?.cornerRadius = 0
+        mainLayer?.borderWidth = 0
         pipLayer?.frame = pipFrame
         pipLayer?.cornerRadius = 18
         pipLayer?.masksToBounds = true
@@ -604,6 +622,7 @@ struct CameraView: View {
     @State private var showModeToast = false
     @State private var mainIsBack = true
     @State private var showGallery = false
+    @State private var torchOn = false
 
     var body: some View {
         GeometryReader { geo in
@@ -723,9 +742,14 @@ struct CameraView: View {
 
     private var topBar: some View {
         HStack {
-            Image(systemName: "bolt.slash.fill")
-                .foregroundStyle(.white.opacity(0.85))
-                .frame(width: 40, height: 40)
+            Button {
+                torchOn.toggle()
+                model.setTorch(on: torchOn)
+            } label: {
+                Image(systemName: torchOn ? "bolt.fill" : "bolt.slash.fill")
+                    .foregroundStyle(torchOn ? .yellow : .white.opacity(0.85))
+                    .frame(width: 40, height: 40)
+            }
             Spacer()
             if model.isRecording, let recordStart {
                 TimelineView(.periodic(from: recordStart, by: 1)) { context in
@@ -755,7 +779,7 @@ struct CameraView: View {
             Color.clear.frame(width: 40, height: 40)
         }
         .padding(.horizontal, 8)
-        .padding(.top, 8)
+        .padding(.top, 56)
     }
 
     private var zoomPills: some View {
