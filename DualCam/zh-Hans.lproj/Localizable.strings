@@ -44,3 +44,8 @@
 "Library" = "图库";
 "All" = "全部";
 "Favorites" = "收藏";
+"Settings" = "设置";
+"Sounds" = "提示音";
+"Recording Sound" = "录制提示音";
+"Shutter Sound" = "拍摄提示音（系统快门声无法关闭）";
+"Done" = "完成";

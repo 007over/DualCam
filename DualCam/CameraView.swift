@@ -133,7 +133,9 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             if backOutput.isRecording { backOutput.stopRecording() }
             if frontOutput.isRecording { frontOutput.stopRecording() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                AudioServicesPlaySystemSound(1118)
+                if UserDefaults.standard.object(forKey: "dualcam.soundRecord") as? Bool ?? true {
+                    AudioServicesPlaySystemSound(1118)
+                }
             }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             return
@@ -149,7 +151,9 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         finishedURLs = [:]
         recordingMainIsBack = mainIsBack
         recordingStart = Date()
-        AudioServicesPlaySystemSound(1117)
+        if UserDefaults.standard.object(forKey: "dualcam.soundRecord") as? Bool ?? true {
+            AudioServicesPlaySystemSound(1117)
+        }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         swapEvents = []
         isRecording = true
@@ -185,7 +189,9 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     func capturePhoto(mainIsBack: Bool) {
         photoImages = [:]
         photoMainIsBack = mainIsBack
-        AudioServicesPlaySystemSound(1108)
+        if UserDefaults.standard.bool(forKey: "dualcam.soundPhoto") {
+            AudioServicesPlaySystemSound(1108)
+        }
         let outputs: [(AVCapturePhotoOutput, Bool)] = pipEnabled
             ? [(backPhotoOutput, true), (frontPhotoOutput, false)]
             : [(mainIsBack ? backPhotoOutput : frontPhotoOutput, mainIsBack)]
@@ -793,6 +799,7 @@ struct CameraView: View {
     @State private var timerSeconds = 0
     @State private var countdown: Int?
     @State private var showControls = false
+    @State private var showSettings = false
 
     var body: some View {
         GeometryReader { geo in
@@ -938,6 +945,9 @@ struct CameraView: View {
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active { model.fetchLatestThumbnail() }
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
         }
         .fullScreenCover(isPresented: $showGallery) {
             DualGalleryView()
@@ -1099,7 +1109,13 @@ struct CameraView: View {
                     }
                 }
                 Spacer()
-                Color.clear.frame(width: 44, height: 44)
+                Button {
+                    showSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .foregroundStyle(.white.opacity(0.9))
+                        .frame(width: 44, height: 44)
+                }
             }
             .padding(.horizontal, 12)
             .padding(.top, 52)
@@ -1271,6 +1287,32 @@ struct CameraView: View {
 
 
 /// In-app gallery of recorded videos, without leaving the tool.
+private struct SettingsView: View {
+    @AppStorage("dualcam.soundRecord") private var soundRecord = true
+    @AppStorage("dualcam.soundPhoto") private var soundPhoto = false
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(L("Sounds")) {
+                    Toggle(L("Recording Sound"), isOn: $soundRecord)
+                    Toggle(L("Shutter Sound"), isOn: $soundPhoto)
+                }
+            }
+            .navigationTitle(L("Settings"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L("Done")) { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium])
+    }
+}
+
+private let thumbCacheManager = PHCachingImageManager()
+
 private struct GalleryThumb: View {
     let asset: PHAsset
     @State private var image: UIImage?
@@ -1288,9 +1330,9 @@ private struct GalleryThumb: View {
             options.deliveryMode = .opportunistic
             options.resizeMode = .fast
             options.isNetworkAccessAllowed = true
-            PHImageManager.default().requestImage(
+            thumbCacheManager.requestImage(
                 for: asset,
-                targetSize: CGSize(width: 240, height: 240),
+                targetSize: CGSize(width: 200, height: 200),
                 contentMode: .aspectFill,
                 options: options) { img, _ in
                 if let img { DispatchQueue.main.async { image = img } }
@@ -1565,7 +1607,9 @@ private struct MediaViewerView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             TabView(selection: $index) {
-                ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { page, asset in
+                ForEach(Array(assets.enumerated())
+                    .filter { abs($0.offset - index) <= 3 },
+                    id: \.element.localIdentifier) { page, asset in
                     Group {
                         if asset.mediaType == .video {
                             DualPlayerView(asset: asset)
