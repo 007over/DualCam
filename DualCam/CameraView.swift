@@ -304,7 +304,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.fetchLimit = 1
-        guard let asset = PHAsset.fetchAssets(with: .video, options: options).firstObject else { return }
+        guard let asset = PHAsset.fetchAssets(with: options).firstObject else {
+            DispatchQueue.main.async { self.thumbnail = nil }
+            return
+        }
         PHImageManager.default().requestImage(for: asset,
                                               targetSize: CGSize(width: 120, height: 120),
                                               contentMode: .aspectFill,
@@ -768,6 +771,7 @@ struct CameraView: View {
     @State private var is4K = false
     @State private var fps = 30
     @State private var showFormat = false
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showGrid = false
     @State private var timerSeconds = 0
     @State private var countdown: Int?
@@ -908,6 +912,12 @@ struct CameraView: View {
         .onDisappear { model.stop() }
         .onChange(of: model.isRecording) { recording in
             recordStart = recording ? Date() : nil
+        }
+        .onChange(of: showGallery) { showing in
+            if !showing { model.fetchLatestThumbnail() }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { model.fetchLatestThumbnail() }
         }
         .overlay(alignment: .top) {
             if showFormat {
