@@ -25,3 +25,12 @@
 "Frame Rate" = "帧速率";
 "Dual capture may step down to fit the hardware budget." = "双摄时可能因硬件预算自动降档。";
 "Gallery" = "相册";
+"Edit" = "编辑";
+"Cancel" = "取消";
+"Save" = "保存";
+"Rotate" = "旋转";
+"Original" = "原图";
+"Vivid" = "鲜明";
+"Mono" = "黑白";
+"Warm" = "暖色";
+"Saved as a new photo" = "已另存为新照片";

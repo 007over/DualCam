@@ -1258,13 +1258,14 @@ private struct DualGalleryView: View {
     @State private var assets: [PHAsset] = []
     @State private var thumbnails: [String: UIImage] = [:]
     @State private var viewingIndex: Int?
+    @AppStorage("dualcam.galleryColumns") private var columns = 3
+    @State private var pinchBase = 3
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 2),
-                                    GridItem(.flexible(), spacing: 2),
-                                    GridItem(.flexible(), spacing: 2)],
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
+                                         count: min(max(columns, 2), 6)),
                           spacing: 2) {
                     ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { index, asset in
                         Button { viewingIndex = index } label: {
@@ -1292,6 +1293,12 @@ private struct DualGalleryView: View {
                     }
                 }
             }
+            .simultaneousGesture(MagnificationGesture()
+                .onChanged { value in
+                    let target = Int((Double(pinchBase) / Double(value)).rounded())
+                    columns = min(max(target, 2), 6)
+                }
+                .onEnded { _ in pinchBase = columns })
             .background(.black)
             .navigationTitle(L("Gallery"))
             .navigationBarTitleDisplayMode(.inline)
@@ -1357,12 +1364,14 @@ private struct GalleryIndex: Identifiable {
 }
 
 private struct MediaViewerView: View {
-    let assets: [PHAsset]
+    @State private var assets: [PHAsset]
     @State private var index: Int
+    @State private var dragOffset: CGFloat = 0
+    @State private var editing = false
     @Environment(\.dismiss) private var dismiss
 
     init(assets: [PHAsset], startIndex: Int) {
-        self.assets = assets
+        _assets = State(initialValue: assets)
         _index = State(initialValue: startIndex)
     }
 
@@ -1382,6 +1391,22 @@ private struct MediaViewerView: View {
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
+            .offset(y: dragOffset)
+            .opacity(1 - min(abs(dragOffset) / 500, 0.6))
+            .simultaneousGesture(DragGesture(minimumDistance: 24)
+                .onChanged { value in
+                    if value.translation.height > 0,
+                       abs(value.translation.height) > abs(value.translation.width) * 1.5 {
+                        dragOffset = value.translation.height
+                    }
+                }
+                .onEnded { value in
+                    if value.translation.height > 110 {
+                        dismiss()
+                    } else {
+                        withAnimation(.easeOut(duration: 0.2)) { dragOffset = 0 }
+                    }
+                })
             VStack {
                 HStack {
                     Button {
@@ -1401,9 +1426,194 @@ private struct MediaViewerView: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
                 Spacer()
+                HStack(spacing: 56) {
+                    if assets.indices.contains(index), assets[index].mediaType == .image {
+                        Button {
+                            editing = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.title3)
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    Button {
+                        deleteCurrent()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.title3)
+                            .foregroundStyle(.white)
+                    }
+                }
+                .padding(.bottom, 28)
             }
         }
         .statusBarHidden(true)
+        .sheet(isPresented: $editing) {
+            if assets.indices.contains(index) {
+                PhotoEditorView(asset: assets[index])
+            }
+        }
+    }
+
+    private func deleteCurrent() {
+        guard assets.indices.contains(index) else { return }
+        let asset = assets[index]
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets([asset] as NSArray)
+        } completionHandler: { success, _ in
+            guard success else { return }
+            DispatchQueue.main.async {
+                assets.remove(at: index)
+                if assets.isEmpty {
+                    dismiss()
+                } else if index >= assets.count {
+                    index = assets.count - 1
+                }
+            }
+        }
+    }
+}
+
+private struct PhotoEditorView: View {
+    let asset: PHAsset
+    @Environment(\.dismiss) private var dismiss
+    @State private var original: UIImage?
+    @State private var rotation = 0
+    @State private var filterIndex = 0
+    @State private var saved = false
+
+    private let filterNames = ["Original", "Vivid", "Mono", "Warm"]
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                ZStack {
+                    Color.black
+                    if let preview {
+                        Image(uiImage: preview)
+                            .resizable()
+                            .scaledToFit()
+                    } else {
+                        ProgressView().tint(.white)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                HStack(spacing: 12) {
+                    ForEach(Array(filterNames.enumerated()), id: \.offset) { idx, name in
+                        Button {
+                            filterIndex = idx
+                        } label: {
+                            Text(L(name))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(filterIndex == idx ? .yellow : .white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(filterIndex == idx ? .white.opacity(0.18) : .white.opacity(0.08),
+                                            in: Capsule())
+                        }
+                    }
+                }
+                Button {
+                    rotation = (rotation + 1) % 4
+                } label: {
+                    Label(L("Rotate"), systemImage: "rotate.right")
+                        .foregroundStyle(.white)
+                }
+                if saved {
+                    Text(L("Saved as a new photo"))
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+            }
+            .padding(.bottom, 20)
+            .background(.black)
+            .navigationTitle(L("Edit"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.black, for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(L("Cancel")) { dismiss() }
+                        .foregroundStyle(.white)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L("Save")) { save() }
+                        .foregroundStyle(.yellow)
+                        .disabled(preview == nil)
+                }
+            }
+            .onAppear(perform: load)
+        }
+    }
+
+    private var preview: UIImage? {
+        guard let original else { return nil }
+        var image = original
+        for _ in 0..<rotation { image = image.rotated90() }
+        return image.filtered(index: filterIndex)
+    }
+
+    private func load() {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImage(
+            for: asset,
+            targetSize: PHImageManagerMaximumSize,
+            contentMode: .aspectFit,
+            options: options) { result, info in
+            let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+            if let result, !degraded {
+                DispatchQueue.main.async { original = result }
+            }
+        }
+    }
+
+    private func save() {
+        guard let preview, let data = preview.jpegData(compressionQuality: 0.95) else { return }
+        PHPhotoLibrary.shared().performChanges {
+            let request = PHAssetCreationRequest.forAsset()
+            request.addResource(with: .photo, data: data, options: nil)
+        } completionHandler: { success, _ in
+            if success {
+                DispatchQueue.main.async {
+                    saved = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private extension UIImage {
+    func rotated90() -> UIImage {
+        let size = CGSize(width: self.size.height, height: self.size.width)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            context.cgContext.translateBy(x: size.width / 2, y: size.height / 2)
+            context.cgContext.rotate(by: .pi / 2)
+            draw(in: CGRect(x: -self.size.width / 2, y: -self.size.height / 2,
+                            width: self.size.width, height: self.size.height))
+        }
+    }
+
+    func filtered(index: Int) -> UIImage {
+        guard index > 0, let ci = CIImage(image: self) else { return self }
+        let filter: CIFilter?
+        switch index {
+        case 1:
+            filter = CIFilter(name: "CIColorControls", parameters: [
+                kCIInputImageKey: ci, kCIInputSaturationKey: 1.4, kCIInputContrastKey: 1.08])
+        case 2:
+            filter = CIFilter(name: "CIPhotoEffectMono", parameters: [kCIInputImageKey: ci])
+        default:
+            filter = CIFilter(name: "CITemperatureAndTint", parameters: [
+                kCIInputImageKey: ci,
+                "inputNeutral": CIVector(x: 6500, y: 0),
+                "inputTargetNeutral": CIVector(x: 5000, y: 0)])
+        }
+        guard let output = filter?.outputImage,
+              let cg = CIContext().createCGImage(output, from: output.extent) else { return self }
+        return UIImage(cgImage: cg, scale: scale, orientation: imageOrientation)
     }
 }
 
