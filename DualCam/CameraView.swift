@@ -1,0 +1,1068 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//
+//  DualCameraTool.swift
+//  In-app front + rear simultaneous video recording.
+//
+//  The stock Camera app's Dual Capture is device-gated to iPhone 17 and
+//  later: on an iPhone 16 Pro Max (iOS 27.0.1) the CAMUserPreference and
+//  candidate CAMFeatureDevelopment keys persist in com.apple.camera.plist
+//  after a reboot, yet no Dual Capture entry appears. The hardware itself
+//  has supported multi-camera capture since the A12, so this tool records
+//  both cameras directly with AVCaptureMultiCamSession instead of trying
+//  to unlock the stock Camera UI. Front and rear are saved as two separate
+//  videos in Photos (audio is recorded on the rear video).
+//
+
+import AVFoundation
+import AVKit
+import Photos
+import SwiftUI
+import UIKit
+
+func L(_ key: String) -> String { NSLocalizedString(key, comment: "") }
+
+// Not @MainActor: session configuration runs on a dedicated queue and must
+// not touch main-actor-isolated state from there (that traps on iOS 27).
+// Published properties are only mutated on the main queue via `onMain`.
+final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
+    @Published var isRecording = false
+    @Published var isReady = false
+    @Published var errorMessage: String?
+    @Published var savedMessage = false
+    @Published var mainIsBack = true
+    @Published var isComposing = false
+    @Published var thumbnail: UIImage?
+
+    let session = AVCaptureMultiCamSession()
+    let backPreviewLayer = AVCaptureVideoPreviewLayer()
+    let frontPreviewLayer = AVCaptureVideoPreviewLayer()
+
+    private let sessionQueue = DispatchQueue(label: "dualcam.session")
+    private let backOutput = AVCaptureMovieFileOutput()
+    private let frontOutput = AVCaptureMovieFileOutput()
+    private var configured = false
+    private var finishingOutputs = 0
+    private var backDeviceRef: AVCaptureDevice?
+    private var finishedURLs: [Bool: URL] = [:]
+    private var recordingMainIsBack = true
+    private var recordingStart: Date?
+    private var swapEvents: [(offset: TimeInterval, mainIsBack: Bool)] = []
+
+    func noteSwap(mainIsBack: Bool) {
+        self.mainIsBack = mainIsBack
+        guard isRecording, let recordingStart else { return }
+        swapEvents.append((Date().timeIntervalSince(recordingStart), mainIsBack))
+    }
+    private var backConnections: [AVCaptureConnection] = []
+
+    var isSupported: Bool { AVCaptureMultiCamSession.isMultiCamSupported }
+
+    override init() {
+        super.init()
+        // Attach preview layers to the session on the main thread, before
+        // they enter the view hierarchy; connections are added later on
+        // the session queue.
+        backPreviewLayer.setSessionWithNoConnection(session)
+        frontPreviewLayer.setSessionWithNoConnection(session)
+        backPreviewLayer.videoGravity = .resizeAspectFill
+        frontPreviewLayer.videoGravity = .resizeAspectFill
+    }
+
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
+    }
+
+    func start() {
+        guard isSupported else {
+            errorMessage = L("This device does not support simultaneous front and rear capture.")
+            return
+        }
+        Task { @MainActor in
+            let cameraOK = await AVCaptureDevice.requestAccess(for: .video)
+            let micOK = await AVCaptureDevice.requestAccess(for: .audio)
+            guard cameraOK else {
+                errorMessage = L("Camera access was denied. Allow it in Settings > Privacy & Security > Camera.")
+                return
+            }
+            if !micOK {
+                errorMessage = L("Microphone access was denied; video will be recorded without audio.")
+            }
+            sessionQueue.async { [weak self] in
+                guard let self else { return }
+                if !self.configured {
+                    self.configured = self.configure()
+                }
+                if self.configured && !self.session.isRunning {
+                    self.session.startRunning()
+                }
+                let ready = self.configured
+                self.onMain { self.isReady = ready }
+            }
+        }
+    }
+
+    func stop() {
+        if isRecording { toggleRecording() }
+        sessionQueue.async { [weak self] in
+            guard let self, self.session.isRunning else { return }
+            self.session.stopRunning()
+        }
+    }
+
+    func toggleRecording() {
+        if isRecording {
+            backOutput.stopRecording()
+            frontOutput.stopRecording()
+            return
+        }
+        savedMessage = false
+        errorMessage = nil
+        let stamp = UUID().uuidString
+        let backURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("DualCam-rear-\(stamp).mov")
+        let frontURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("DualCam-front-\(stamp).mov")
+        finishingOutputs = 2
+        finishedURLs = [:]
+        recordingMainIsBack = mainIsBack
+        recordingStart = Date()
+        swapEvents = []
+        isRecording = true
+        backOutput.startRecording(to: backURL, recordingDelegate: self)
+        frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+    }
+
+    func focus(at point: CGPoint) {
+        guard let device = backDeviceRef else { return }
+        sessionQueue.async {
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported {
+                    device.focusPointOfInterest = point
+                    device.focusMode = .autoFocus
+                }
+                if device.isExposurePointOfInterestSupported {
+                    device.exposurePointOfInterest = point
+                    device.exposureMode = .autoExpose
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
+    }
+
+    func setZoom(_ factor: CGFloat, animated: Bool = false) {
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if let device = self.backDeviceRef {
+                do {
+                    try device.lockForConfiguration()
+                    let clamped = min(max(factor, device.minAvailableVideoZoomFactor),
+                                      device.maxAvailableVideoZoomFactor)
+                    if animated {
+                        device.ramp(toVideoZoomFactor: clamped, withRate: 3.0)
+                    } else {
+                        device.videoZoomFactor = clamped
+                    }
+                    device.unlockForConfiguration()
+                } catch {}
+            }
+            if !animated {
+                for connection in self.backConnections {
+                    connection.videoScaleAndCropFactor = min(factor, connection.videoMaxScaleAndCropFactor)
+                }
+            }
+        }
+    }
+
+    func fetchLatestThumbnail() {
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        options.fetchLimit = 1
+        guard let asset = PHAsset.fetchAssets(with: .video, options: options).firstObject else { return }
+        PHImageManager.default().requestImage(for: asset,
+                                              targetSize: CGSize(width: 120, height: 120),
+                                              contentMode: .aspectFill,
+                                              options: nil) { [weak self] image, _ in
+            DispatchQueue.main.async { self?.thumbnail = image }
+        }
+    }
+
+    // MARK: - Session setup (session queue)
+
+    private func configure() -> Bool {
+        guard let backDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+              let frontDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        else {
+            reportError(L("Could not find both front and rear cameras."))
+            return false
+        }
+        backDeviceRef = backDevice
+        // Try 1080p-class formats first, then step down until the pair fits
+        // the multi-cam hardware budget. On a 16 Pro Max the largest
+        // multi-cam formats for both cameras together exceed it, which
+        // leaves a black preview and unusable outputs.
+        var lastCost: Float = 0
+        for maxDimension: Int32 in [1920, 1280, 960, 640] {
+            pickFormat(for: backDevice, maxDimension: maxDimension)
+            pickFormat(for: frontDevice, maxDimension: maxDimension)
+            if attemptConfigure(backDevice: backDevice, frontDevice: frontDevice) {
+                return true
+            }
+            lastCost = session.hardwareCost
+            teardown()
+        }
+        reportError(L("Could not configure the dual camera session.") + " (hardwareCost \(String(format: "%.2f", lastCost)))")
+        return false
+    }
+
+    private func teardown() {
+        session.beginConfiguration()
+        for input in session.inputs { session.removeInput(input) }
+        for output in session.outputs { session.removeOutput(output) }
+        session.commitConfiguration()
+    }
+
+    private func attemptConfigure(backDevice: AVCaptureDevice, frontDevice: AVCaptureDevice) -> Bool {
+        session.beginConfiguration()
+        session.sessionPreset = .inputPriority
+
+        guard let backInput = try? AVCaptureDeviceInput(device: backDevice),
+              let frontInput = try? AVCaptureDeviceInput(device: frontDevice),
+              session.canAddInput(backInput), session.canAddInput(frontInput),
+              session.canAddOutput(backOutput), session.canAddOutput(frontOutput)
+        else {
+            session.commitConfiguration()
+            return false
+        }
+        session.addInputWithNoConnections(backInput)
+        session.addInputWithNoConnections(frontInput)
+        session.addOutputWithNoConnections(backOutput)
+        session.addOutputWithNoConnections(frontOutput)
+
+        guard let backPort = backInput.ports(for: .video,
+                                             sourceDeviceType: backDevice.deviceType,
+                                             sourceDevicePosition: backDevice.position).first,
+              let frontPort = frontInput.ports(for: .video,
+                                               sourceDeviceType: frontDevice.deviceType,
+                                               sourceDevicePosition: frontDevice.position).first
+        else {
+            session.commitConfiguration()
+            return false
+        }
+        var wired = true
+        backConnections = []
+        if let c = addConnection(port: backPort, to: backOutput, mirrored: false) {
+            backConnections.append(c)
+        } else { wired = false }
+        wired = addConnection(port: frontPort, to: frontOutput, mirrored: true) != nil && wired
+        if let c = addPreviewConnection(port: backPort, to: backPreviewLayer, mirrored: false) {
+            backConnections.append(c)
+        } else { wired = false }
+        wired = addPreviewConnection(port: frontPort, to: frontPreviewLayer, mirrored: true) != nil && wired
+
+        // Audio goes on the rear video only; one microphone input cannot be
+        // fanned out to both movie outputs reliably across devices.
+        if let mic = AVCaptureDevice.default(for: .audio),
+           let micInput = try? AVCaptureDeviceInput(device: mic),
+           session.canAddInput(micInput) {
+            session.addInputWithNoConnections(micInput)
+            if let micPort = micInput.ports.first(where: { $0.mediaType == .audio }) {
+                let connection = AVCaptureConnection(inputPorts: [micPort], output: backOutput)
+                if session.canAddConnection(connection) {
+                    session.addConnection(connection)
+                }
+            }
+        }
+        session.commitConfiguration()
+        return wired && session.hardwareCost <= 1.0
+    }
+
+    @discardableResult
+    private func addConnection(port: AVCaptureInput.Port, to output: AVCaptureMovieFileOutput, mirrored: Bool) -> AVCaptureConnection? {
+        let connection = AVCaptureConnection(inputPorts: [port], output: output)
+        if connection.isVideoOrientationSupported {
+            connection.videoOrientation = .portrait
+        }
+        if connection.isVideoMirroringSupported {
+            // Setting isVideoMirrored throws while automatic adjustment is
+            // on (the default for preview connections).
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = mirrored
+        }
+        guard session.canAddConnection(connection) else { return nil }
+        session.addConnection(connection)
+        return connection
+    }
+
+    @discardableResult
+    private func addPreviewConnection(port: AVCaptureInput.Port,
+                                      to layer: AVCaptureVideoPreviewLayer, mirrored: Bool) -> AVCaptureConnection? {
+        let connection = AVCaptureConnection(inputPort: port, videoPreviewLayer: layer)
+        if connection.isVideoOrientationSupported {
+            connection.videoOrientation = .portrait
+        }
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = mirrored
+        }
+        guard session.canAddConnection(connection) else { return nil }
+        session.addConnection(connection)
+        return connection
+    }
+
+    /// Largest multi-cam format at or below `maxDimension` that runs at
+    /// 30 fps. Must be set before the device input joins the session.
+    private func pickFormat(for device: AVCaptureDevice, maxDimension: Int32) {
+        let candidates = device.formats.filter { format in
+            guard format.isMultiCamSupported else { return false }
+            let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            guard dims.width <= maxDimension, dims.height <= maxDimension else { return false }
+            return format.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= 30 && $0.maxFrameRate >= 30
+            }
+        }
+        let best = candidates.max { a, b in
+            let da = CMVideoFormatDescriptionGetDimensions(a.formatDescription)
+            let db = CMVideoFormatDescriptionGetDimensions(b.formatDescription)
+            return Int(da.width) * Int(da.height) < Int(db.width) * Int(db.height)
+        }
+        guard let best else { return }
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = best
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
+            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+            device.unlockForConfiguration()
+        } catch {
+            // Keep the device default format; the session may still work.
+        }
+    }
+
+    private func reportError(_ message: String) {
+        onMain { self.errorMessage = message }
+    }
+}
+
+extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
+    nonisolated func fileOutput(_ output: AVCaptureFileOutput,
+                                didFinishRecordingTo outputFileURL: URL,
+                                from connections: [AVCaptureConnection],
+                                error: Error?) {
+        DispatchQueue.main.async {
+            if let error {
+                self.errorMessage = error.localizedDescription
+                try? FileManager.default.removeItem(at: outputFileURL)
+            } else {
+                self.finishedURLs[output === self.backOutput] = outputFileURL
+            }
+            self.finishingOutputs -= 1
+            if self.finishingOutputs <= 0 {
+                self.isRecording = false
+                self.finishRecording()
+            }
+        }
+    }
+
+    /// Compose a stock-style picture-in-picture file from the two takes,
+    /// then save it plus both originals to Photos.
+    private func finishRecording() {
+        guard let backURL = finishedURLs[true], let frontURL = finishedURLs[false] else {
+            for url in finishedURLs.values { saveToPhotos(url) }
+            finishedURLs = [:]
+            return
+        }
+        finishedURLs = [:]
+        isComposing = true
+        let mainIsBack = recordingMainIsBack
+        let events = swapEvents
+        Task {
+            let composite = await Self.composePictureInPicture(backURL: backURL,
+                                                               frontURL: frontURL,
+                                                               mainIsBack: mainIsBack, swapEvents: events)
+            await MainActor.run {
+                self.isComposing = false
+                if let composite {
+                    self.saveToPhotos(composite)
+                    try? FileManager.default.removeItem(at: backURL)
+                    try? FileManager.default.removeItem(at: frontURL)
+                } else {
+                    self.saveToPhotos(backURL)
+                    self.saveToPhotos(frontURL)
+                }
+            }
+        }
+    }
+
+    private static func composePictureInPicture(backURL: URL, frontURL: URL,
+                                                mainIsBack: Bool,
+                                                swapEvents: [(offset: TimeInterval, mainIsBack: Bool)]) async -> URL? {
+        let backAsset = AVURLAsset(url: backURL)
+        let frontAsset = AVURLAsset(url: frontURL)
+        guard let backTrack = try? await backAsset.loadTracks(withMediaType: .video).first,
+              let frontTrack = try? await frontAsset.loadTracks(withMediaType: .video).first,
+              let backDuration = try? await backAsset.load(.duration),
+              let frontDuration = try? await frontAsset.load(.duration)
+        else { return nil }
+        let duration = min(backDuration, frontDuration)
+        let range = CMTimeRange(start: .zero, duration: duration)
+
+        let composition = AVMutableComposition()
+        guard let mainCompTrack = composition.addMutableTrack(withMediaType: .video,
+                                                              preferredTrackID: kCMPersistentTrackID_Invalid),
+              let pipCompTrack = composition.addMutableTrack(withMediaType: .video,
+                                                             preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { return nil }
+        do {
+            try mainCompTrack.insertTimeRange(range, of: backTrack, at: .zero)
+            try pipCompTrack.insertTimeRange(range, of: frontTrack, at: .zero)
+            if let audioTrack = try? await backAsset.loadTracks(withMediaType: .audio).first,
+               let audioCompTrack = composition.addMutableTrack(withMediaType: .audio,
+                                                                preferredTrackID: kCMPersistentTrackID_Invalid) {
+                try audioCompTrack.insertTimeRange(range, of: audioTrack, at: .zero)
+            }
+        } catch { return nil }
+
+        let renderSize = CGSize(width: 1080, height: 1920)
+        func transform(for track: AVAssetTrack, target: CGRect, fill: Bool) async -> CGAffineTransform {
+            let natural = (try? await track.load(.naturalSize)) ?? renderSize
+            let preferred = (try? await track.load(.preferredTransform)) ?? .identity
+            let oriented = CGRect(origin: .zero, size: natural).applying(preferred)
+            let scale = fill
+                ? max(target.width / oriented.width, target.height / oriented.height)
+                : min(target.width / oriented.width, target.height / oriented.height)
+            let scaledWidth = oriented.width * scale
+            let scaledHeight = oriented.height * scale
+            let tx = target.minX + (target.width - scaledWidth) / 2 - oriented.minX * scale
+            let ty = target.minY + (target.height - scaledHeight) / 2 - oriented.minY * scale
+            return preferred
+                .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+                .concatenating(CGAffineTransform(translationX: tx, y: ty))
+        }
+        let pipWidth: CGFloat = 300
+        let pipRect = CGRect(x: renderSize.width - pipWidth - 36, y: 36,
+                             width: pipWidth, height: pipWidth * 16 / 9)
+        let fullRect = CGRect(origin: .zero, size: renderSize)
+        let backFull = await transform(for: backTrack, target: fullRect, fill: true)
+        let frontFull = await transform(for: frontTrack, target: fullRect, fill: true)
+        let backPip = await transform(for: backTrack, target: pipRect, fill: true)
+        let frontPip = await transform(for: frontTrack, target: pipRect, fill: true)
+        let backHeight = (try? await backTrack.load(.naturalSize).height) ?? renderSize.height
+        let frontHeight = (try? await frontTrack.load(.naturalSize).height) ?? renderSize.height
+        // Segment the composition at every main-camera swap so the
+        // recorded picture follows the preview swaps.
+        var points: [(TimeInterval, Bool)] = [(0, mainIsBack)]
+        for event in swapEvents where event.offset > 0.05 && event.offset < duration.seconds - 0.05 {
+            points.append((event.offset, event.mainIsBack))
+        }
+        var instructions: [PipInstruction] = []
+        for (index, point) in points.enumerated() {
+            let start = CMTime(seconds: point.0, preferredTimescale: 600)
+            let end = index + 1 < points.count
+                ? CMTime(seconds: points[index + 1].0, preferredTimescale: 600)
+                : duration
+            let segmentRange = CMTimeRange(start: start, end: end)
+            let backIsMain = point.1
+            instructions.append(PipInstruction(
+                timeRange: segmentRange,
+                mainTrackID: backIsMain ? mainCompTrack.trackID : pipCompTrack.trackID,
+                pipTrackID: backIsMain ? pipCompTrack.trackID : mainCompTrack.trackID,
+                mainTransform: backIsMain ? backFull : frontFull,
+                pipTransform: backIsMain ? frontPip : backPip,
+                mainNaturalHeight: backIsMain ? backHeight : frontHeight,
+                pipNaturalHeight: backIsMain ? frontHeight : backHeight,
+                pipRect: pipRect,
+                renderSize: renderSize))
+        }
+        let videoComposition = AVMutableVideoComposition()
+        videoComposition.renderSize = renderSize
+        videoComposition.frameDuration = CMTime(value: 1, timescale: 30)
+        videoComposition.customVideoCompositorClass = PipCompositor.self
+        videoComposition.instructions = instructions
+
+        let outputURL = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("DualCam-pip-\(UUID().uuidString).mp4")
+        guard let export = AVAssetExportSession(asset: composition,
+                                                presetName: AVAssetExportPresetHighestQuality)
+        else { return nil }
+        export.outputURL = outputURL
+        export.outputFileType = .mp4
+        export.videoComposition = videoComposition
+        export.shouldOptimizeForNetworkUse = true
+        await export.export()
+        return export.status == .completed ? outputURL : nil
+    }
+
+    private func saveToPhotos(_ url: URL) {
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+            guard status == .authorized || status == .limited else {
+                DispatchQueue.main.async {
+                    self?.errorMessage = L("Photo library access was denied; the recording was not saved.")
+                }
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetCreationRequest.creationRequestForAssetFromVideo(atFileURL: url)
+            } completionHandler: { success, error in
+                try? FileManager.default.removeItem(at: url)
+                DispatchQueue.main.async {
+                    if success {
+                        self?.savedMessage = true
+                        self?.fetchLatestThumbnail()
+                    } else if let error {
+                        self?.errorMessage = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Stock-style camera interface
+
+private enum PipCorner { case topLeading, topTrailing, bottomLeading, bottomTrailing }
+
+private final class DualPreviewView: UIView {
+    var mainLayer: AVCaptureVideoPreviewLayer?
+    var pipLayer: AVCaptureVideoPreviewLayer?
+    var pipFrame: CGRect = .zero {
+        didSet { setNeedsLayout() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mainLayer?.frame = bounds
+        pipLayer?.frame = pipFrame
+        pipLayer?.cornerRadius = 18
+        pipLayer?.masksToBounds = true
+        pipLayer?.borderWidth = 1
+        pipLayer?.borderColor = UIColor.white.withAlphaComponent(0.7).cgColor
+        CATransaction.commit()
+    }
+}
+
+private struct DualPreview: UIViewRepresentable {
+    let model: DualCameraModel
+    let pipFrame: CGRect
+    let mainIsBack: Bool
+
+    func makeUIView(context: Context) -> DualPreviewView {
+        let view = DualPreviewView()
+        view.backgroundColor = .black
+        view.layer.addSublayer(model.backPreviewLayer)
+        view.layer.addSublayer(model.frontPreviewLayer)
+        return view
+    }
+
+    func updateUIView(_ uiView: DualPreviewView, context: Context) {
+        uiView.mainLayer = mainIsBack ? model.backPreviewLayer : model.frontPreviewLayer
+        uiView.pipLayer = mainIsBack ? model.frontPreviewLayer : model.backPreviewLayer
+        if let pip = uiView.pipLayer, uiView.layer.sublayers?.last !== pip {
+            uiView.layer.addSublayer(pip)
+        }
+        uiView.pipFrame = pipFrame
+        uiView.setNeedsLayout()
+    }
+}
+
+/// Full-screen interface modelled on the stock Camera app's Dual Capture:
+/// rear camera full frame, front camera in a draggable picture-in-picture
+/// window, mode strip, zoom pills and the familiar record button. It is
+/// still an in-app tool — iOS does not let third-party apps add modes to
+/// the stock Camera app — but the shooting experience matches.
+struct CameraView: View {
+    @StateObject private var model = DualCameraModel()
+    @State private var pipCorner: PipCorner = .topTrailing
+    @State private var pipDrag: CGSize = .zero
+    @State private var zoom: CGFloat = 1
+    @State private var zoomBase: CGFloat = 1
+    @State private var recordStart: Date?
+    @State private var focusPoint: CGPoint?
+    @State private var showModeToast = false
+    @State private var mainIsBack = true
+    @State private var showGallery = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let pipWidth = geo.size.width * 0.28
+            let pipHeight = pipWidth * 16 / 9
+            let pipFrame = pipFrame(in: geo.size, width: pipWidth, height: pipHeight)
+            ZStack {
+                DualPreview(model: model, pipFrame: pipFrame, mainIsBack: mainIsBack, swapEvents: events)
+                    .ignoresSafeArea()
+                Color.clear
+                    .contentShape(Rectangle())
+                    .gesture(MagnificationGesture()
+                        .onChanged { value in
+                            zoom = min(max(zoomBase * value, 1), 5)
+                            model.setZoom(zoom)
+                        }
+                        .onEnded { _ in
+                            zoomBase = zoom
+                        })
+                    .onTapGesture { location in
+                        focusPoint = location
+                        model.focus(at: CGPoint(x: location.x / geo.size.width,
+                                                y: location.y / geo.size.height))
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                            if focusPoint == location { focusPoint = nil }
+                        }
+                    }
+                if let focusPoint {
+                    RoundedRectangle(cornerRadius: 2)
+                        .strokeBorder(.yellow, lineWidth: 1.5)
+                        .frame(width: 72, height: 72)
+                        .position(focusPoint)
+                }
+                // Draggable PiP window.
+                Color.clear
+                    .frame(width: pipFrame.width, height: pipFrame.height)
+                    .contentShape(Rectangle())
+                    .position(x: pipFrame.midX, y: pipFrame.midY)
+                    .gesture(DragGesture()
+                        .onChanged { pipDrag = $0.translation }
+                        .onEnded { value in
+                            let center = CGPoint(x: pipFrame.midX + value.translation.width,
+                                                 y: pipFrame.midY + value.translation.height)
+                            pipCorner = corner(for: center, in: geo.size)
+                            pipDrag = .zero
+                        })
+                VStack(spacing: 0) {
+                    topBar
+                    Spacer()
+                    if showModeToast {
+                        Text(L("Dual capture is video only"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .padding(.bottom, 12)
+                    }
+                    if let errorMessage = model.errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(10)
+                            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
+                            .padding(.horizontal, 24)
+                            .padding(.bottom, 12)
+                    }
+                    zoomPills
+                    modeStrip
+                    controls
+                }
+            }
+            .background(.black)
+        }
+        .statusBarHidden(true)
+        .onAppear {
+            model.start()
+            model.fetchLatestThumbnail()
+        }
+        .onDisappear { model.stop() }
+        .onChange(of: model.isRecording) { recording in
+            recordStart = recording ? Date() : nil
+        }
+        .fullScreenCover(isPresented: $showGallery) {
+            DualGalleryView()
+        }
+    }
+
+    private func pipFrame(in size: CGSize, width: CGFloat, height: CGFloat) -> CGRect {
+        let margin: CGFloat = 16
+        let top: CGFloat = 72
+        let bottom = size.height - height - 210
+        let x: CGFloat
+        let y: CGFloat
+        switch pipCorner {
+        case .topLeading: x = margin; y = top
+        case .topTrailing: x = size.width - width - margin; y = top
+        case .bottomLeading: x = margin; y = bottom
+        case .bottomTrailing: x = size.width - width - margin; y = bottom
+        }
+        return CGRect(x: x + pipDrag.width, y: y + pipDrag.height, width: width, height: height)
+    }
+
+    private func corner(for center: CGPoint, in size: CGSize) -> PipCorner {
+        let leading = center.x < size.width / 2
+        let top = center.y < size.height / 2
+        switch (leading, top) {
+        case (true, true): return .topLeading
+        case (false, true): return .topTrailing
+        case (true, false): return .bottomLeading
+        case (false, false): return .bottomTrailing
+        }
+    }
+
+    private var topBar: some View {
+        HStack {
+            Image(systemName: "bolt.slash.fill")
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: 40, height: 40)
+            Spacer()
+            if model.isRecording, let recordStart {
+                TimelineView(.periodic(from: recordStart, by: 1)) { context in
+                    let elapsed = Int(context.date.timeIntervalSince(recordStart))
+                    HStack(spacing: 6) {
+                        Circle().fill(.red).frame(width: 8, height: 8)
+                        Text(String(format: "%02d:%02d", elapsed / 60, elapsed % 60))
+                            .font(.callout.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.45), in: Capsule())
+                }
+            } else if model.isComposing {
+                HStack(spacing: 6) {
+                    ProgressView().tint(.white)
+                    Text(L("Composing…"))
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.black.opacity(0.45), in: Capsule())
+            }
+            Spacer()
+            Color.clear.frame(width: 40, height: 40)
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 8)
+    }
+
+    private var zoomPills: some View {
+        HStack(spacing: 4) {
+            ForEach([CGFloat(1), 2, 5], id: \.self) { factor in
+                Button {
+                    zoom = factor
+                    zoomBase = factor
+                    model.setZoom(factor, animated: true)
+                } label: {
+                    Text(factor == 1 ? "1×" : String(format: "%.0f", factor))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(zoom == factor ? .yellow : .white)
+                        .frame(width: 34, height: 34)
+                        .background(.black.opacity(0.45), in: Circle())
+                }
+            }
+        }
+        .padding(.bottom, 14)
+    }
+
+    private var modeStrip: some View {
+        HStack(spacing: 26) {
+            ForEach([L("Slow Motion"), L("Video"), L("Photo"), L("Portrait")], id: \.self) { mode in
+                Button {
+                    if mode != L("Video") {
+                        showModeToast = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                            showModeToast = false
+                        }
+                    }
+                } label: {
+                    Text(mode.uppercased())
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(mode == L("Video") ? .yellow : .white.opacity(0.75))
+                }
+            }
+        }
+        .padding(.bottom, 18)
+    }
+
+    private var controls: some View {
+        HStack {
+            Button {
+                showGallery = true
+            } label: {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(.white.opacity(0.18))
+                    if let thumbnail = model.thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Image(systemName: "photo.on.rectangle")
+                            .foregroundStyle(.white)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.white, lineWidth: 1.5))
+            }
+            Spacer()
+            Button {
+                model.toggleRecording()
+            } label: {
+                ZStack {
+                    Circle()
+                        .strokeBorder(.white, lineWidth: 5)
+                        .frame(width: 76, height: 76)
+                    RoundedRectangle(cornerRadius: model.isRecording ? 7 : 33, style: .continuous)
+                        .fill(.red)
+                        .frame(width: model.isRecording ? 34 : 66,
+                               height: model.isRecording ? 34 : 66)
+                }
+            }
+            .disabled(!model.isReady && !model.isRecording)
+            .opacity(model.isReady || model.isRecording ? 1 : 0.4)
+            .accessibilityLabel(model.isRecording ? L("Stop recording") : L("Start recording"))
+            Spacer()
+            Button {
+                mainIsBack.toggle()
+                model.noteSwap(mainIsBack: mainIsBack)
+            } label: {
+                Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .background(.white.opacity(0.18), in: Circle())
+            }
+            .accessibilityLabel(L("Swap cameras"))
+        }
+        .padding(.horizontal, 34)
+        .padding(.bottom, 34)
+    }
+}
+
+
+/// In-app gallery of recorded videos, without leaving the tool.
+private struct DualGalleryView: View {
+    @State private var assets: [PHAsset] = []
+    @State private var thumbnails: [String: UIImage] = [:]
+    @State private var playing: PHAsset?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
+                          spacing: 2) {
+                    ForEach(assets, id: \.localIdentifier) { asset in
+                        Button { playing = asset } label: {
+                            ZStack(alignment: .bottomLeading) {
+                                if let image = thumbnails[asset.localIdentifier] {
+                                    Image(uiImage: image)
+                                        .resizable()
+                                        .scaledToFill()
+                                } else {
+                                    Color.gray.opacity(0.3)
+                                }
+                                Text(durationText(asset.duration))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.white)
+                                    .padding(4)
+                                    .shadow(radius: 2)
+                            }
+                            .aspectRatio(9 / 16, contentMode: .fill)
+                            .clipped()
+                        }
+                    }
+                }
+            }
+            .navigationTitle(L("Videos"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L("Done")) { dismiss() }
+                }
+            }
+            .onAppear(perform: load)
+            .fullScreenCover(item: $playing) { asset in
+                DualPlayerView(asset: asset)
+            }
+        }
+    }
+
+    private func durationText(_ duration: TimeInterval) -> String {
+        let total = Int(duration.rounded())
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func load() {
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+            guard status == .authorized || status == .limited else { return }
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            options.fetchLimit = 60
+            let result = PHAsset.fetchAssets(with: .video, options: options)
+            var found: [PHAsset] = []
+            result.enumerateObjects { asset, _, _ in found.append(asset) }
+            DispatchQueue.main.async {
+                assets = found
+                for asset in found {
+                    let thumbOptions = PHImageRequestOptions()
+                    thumbOptions.deliveryMode = .highQualityFormat
+                    thumbOptions.resizeMode = .exact
+                    thumbOptions.isNetworkAccessAllowed = true
+                    PHImageManager.default().requestImage(
+                        for: asset,
+                        targetSize: CGSize(width: 600, height: 1067),
+                        contentMode: .aspectFill,
+                        options: thumbOptions) { image, info in
+                        let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                        if let image, !degraded {
+                            DispatchQueue.main.async {
+                                thumbnails[asset.localIdentifier] = image
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension PHAsset: @retroactive Identifiable {
+    public var id: String { localIdentifier }
+}
+
+private struct DualPlayerView: View {
+    let asset: PHAsset
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let player {
+                VideoPlayer(player: player)
+                    .ignoresSafeArea()
+            } else {
+                ProgressView().tint(.white)
+            }
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(16)
+                    }
+                }
+                Spacer()
+            }
+        }
+        .onAppear {
+            let options = PHVideoRequestOptions()
+            options.isNetworkAccessAllowed = true
+            options.deliveryMode = .highQualityFormat
+            options.version = .current
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: options) { avAsset, _, _ in
+                DispatchQueue.main.async {
+                    if let avAsset {
+                        player = AVPlayer(playerItem: AVPlayerItem(asset: avAsset))
+                        player?.play()
+                    }
+                }
+            }
+        }
+        .onDisappear { player?.pause() }
+    }
+}
+
+
+/// Instruction carrying everything the PiP compositor needs, including the
+/// layer transforms (in top-left-origin render coordinates) for both
+/// tracks and the PiP rectangle to round.
+private final class PipInstruction: NSObject, AVVideoCompositionInstructionProtocol {
+    let timeRange: CMTimeRange
+    let enablePostProcessing = false
+    let containsTweening = false
+    let requiredSourceTrackIDs: [NSValue]?
+    let passthroughTrackID: CMPersistentTrackID = kCMPersistentTrackID_Invalid
+    let mainTrackID: CMPersistentTrackID
+    let pipTrackID: CMPersistentTrackID
+    let mainTransform: CGAffineTransform
+    let pipTransform: CGAffineTransform
+    let mainNaturalHeight: CGFloat
+    let pipNaturalHeight: CGFloat
+    let pipRect: CGRect
+    let renderSize: CGSize
+
+    init(timeRange: CMTimeRange, mainTrackID: CMPersistentTrackID, pipTrackID: CMPersistentTrackID,
+         mainTransform: CGAffineTransform, pipTransform: CGAffineTransform,
+         mainNaturalHeight: CGFloat, pipNaturalHeight: CGFloat,
+         pipRect: CGRect, renderSize: CGSize) {
+        self.timeRange = timeRange
+        self.mainTrackID = mainTrackID
+        self.pipTrackID = pipTrackID
+        self.mainTransform = mainTransform
+        self.pipTransform = pipTransform
+        self.mainNaturalHeight = mainNaturalHeight
+        self.pipNaturalHeight = pipNaturalHeight
+        self.pipRect = pipRect
+        self.renderSize = renderSize
+        self.requiredSourceTrackIDs = [NSNumber(value: mainTrackID), NSNumber(value: pipTrackID)]
+        super.init()
+    }
+}
+
+/// Composites main + PiP frames with rounded PiP corners to match the
+/// preview. Layer-instruction transforms use a top-left origin; Core
+/// Image uses bottom-left, so each transform is conjugated by a Y flip.
+private final class PipCompositor: NSObject, AVVideoCompositing {
+    private let context = CIContext()
+    private let queue = DispatchQueue(label: "dualcam.compositor")
+
+    var sourcePixelBufferAttributes: [String: Any]? {
+        [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+    }
+    var requiredPixelBufferAttributesForRenderContext: [String: Any] {
+        [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+    }
+
+    func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
+
+    func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
+        queue.async {
+            guard let instruction = request.videoCompositionInstruction as? PipInstruction,
+                  let mainBuffer = request.sourceFrame(byTrackID: instruction.mainTrackID),
+                  let pipBuffer = request.sourceFrame(byTrackID: instruction.pipTrackID),
+                  let output = request.renderContext.newPixelBuffer()
+            else {
+                request.finish(with: NSError(domain: "DualCam", code: -1))
+                return
+            }
+            func ciTransform(_ transform: CGAffineTransform, sourceHeight: CGFloat) -> CGAffineTransform {
+                let flipSource = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: sourceHeight)
+                let flipRender = CGAffineTransform(a: 1, b: 0, c: 0, d: -1,
+                                                   tx: 0, ty: instruction.renderSize.height)
+                return flipSource.concatenating(transform).concatenating(flipRender)
+            }
+            let mainImage = CIImage(cvPixelBuffer: mainBuffer)
+                .transformed(by: ciTransform(instruction.mainTransform,
+                                             sourceHeight: instruction.mainNaturalHeight))
+            let pipImage = CIImage(cvPixelBuffer: pipBuffer)
+                .transformed(by: ciTransform(instruction.pipTransform,
+                                             sourceHeight: instruction.pipNaturalHeight))
+            let cropRect = CGRect(x: instruction.pipRect.minX,
+                                  y: instruction.renderSize.height - instruction.pipRect.maxY,
+                                  width: instruction.pipRect.width,
+                                  height: instruction.pipRect.height)
+            let mask = CIFilter(name: "CIRoundedRectangleGenerator", parameters: [
+                kCIInputExtentKey: CIVector(cgRect: cropRect),
+                "inputRadius": 36.0,
+                kCIInputColorKey: CIColor.white,
+            ])?.outputImage
+            let blended = CIFilter(name: "CIBlendWithMask", parameters: [
+                kCIInputImageKey: pipImage.cropped(to: cropRect),
+                kCIInputBackgroundImageKey: mainImage,
+                kCIInputMaskImageKey: mask as Any,
+            ])?.outputImage ?? mainImage
+            self.context.render(blended,
+                                to: output,
+                                bounds: CGRect(origin: .zero, size: instruction.renderSize),
+                                colorSpace: CGColorSpaceCreateDeviceRGB())
+            request.finish(withComposedVideoFrame: output)
+        }
+    }
+
+    func cancelAllPendingVideoCompositionRequests() {}
+}

@@ -1,0 +1,17 @@
+"Slow Motion" = "慢动作";
+"Video" = "视频";
+"Photo" = "照片";
+"Portrait" = "人像";
+"Dual capture is video only" = "双摄仅支持视频模式";
+"Composing…" = "合成中…";
+"Videos" = "视频";
+"Done" = "完成";
+"Start recording" = "开始录制";
+"Stop recording" = "停止录制";
+"Swap cameras" = "切换主画面";
+"This device does not support simultaneous front and rear capture." = "此设备不支持前后双摄。";
+"Camera access was denied. Allow it in Settings > Privacy & Security > Camera." = "相机权限被拒绝，请在设置中允许。";
+"Microphone access was denied; video will be recorded without audio." = "麦克风权限被拒绝，视频将无声。";
+"Could not find both front and rear cameras." = "找不到前后摄像头。";
+"Could not configure the dual camera session." = "双摄会话配置失败。";
+"Photo library access was denied; the recording was not saved." = "相册权限被拒绝，录像未保存。";
