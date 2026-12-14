@@ -328,7 +328,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         // multi-cam formats for both cameras together exceed it, which
         // leaves a black preview and unusable outputs.
         var lastCost: Float = 0
-        for maxDimension: Int32 in [targetMaxDimension, 1280, 960, 640] where maxDimension <= targetMaxDimension {
+        for maxDimension: Int32 in [targetMaxDimension, 2560, 1920, 1280, 960, 640] where maxDimension <= targetMaxDimension {
             pickFormat(for: backDevice, maxDimension: maxDimension)
             pickFormat(for: frontDevice, maxDimension: maxDimension)
             if attemptConfigure(backDevice: backDevice, frontDevice: frontDevice) {
@@ -447,7 +447,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     /// 30 fps. Must be set before the device input joins the session.
     private func pickFormat(for device: AVCaptureDevice, maxDimension: Int32) {
         let candidates = device.formats.filter { format in
-            guard format.isMultiCamSupported else { return false }
+            if pipEnabled { guard format.isMultiCamSupported else { return false } }
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width <= maxDimension, dims.height <= maxDimension else { return false }
             return format.videoSupportedFrameRateRanges.contains {
@@ -765,7 +765,9 @@ struct CameraView: View {
     @State private var torchOn = false
     @State private var isPhotoMode = true
     @State private var pipEnabled = false
-    @State private var qualityLabel = "1080p · 30"
+    @State private var is4K = false
+    @State private var fps = 30
+    @State private var showFormat = false
     @State private var showGrid = false
     @State private var timerSeconds = 0
     @State private var countdown: Int?
@@ -907,9 +909,88 @@ struct CameraView: View {
         .onChange(of: model.isRecording) { recording in
             recordStart = recording ? Date() : nil
         }
+        .overlay(alignment: .bottom) {
+            if showFormat {
+                formatPicker
+                    .transition(.move(edge: .bottom))
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: showFormat)
         .fullScreenCover(isPresented: $showGallery) {
             DualGalleryView()
         }
+    }
+
+    private func applyFormat() {
+        model.applyQuality(maxDimension: is4K ? 3840 : 1920, fps: Double(fps))
+    }
+
+    private var formatPicker: some View {
+        VStack(spacing: 18) {
+            HStack {
+                Button {
+                    showFormat = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        .background(.white.opacity(0.12), in: Circle())
+                }
+                Spacer()
+                Text(L("Format"))
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Color.clear.frame(width: 40, height: 40)
+            }
+            HStack(spacing: 28) {
+                Text(L("Resolution"))
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(width: 64, alignment: .leading)
+                ForEach([false, true], id: \.self) { option in
+                    Button {
+                        is4K = option
+                        if !option && fps == 24 { fps = 30 }
+                        applyFormat()
+                    } label: {
+                        Text((is4K == option ? "• " : "") + (option ? "4K" : L("HD")))
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(is4K == option ? .yellow : .white)
+                    }
+                }
+                Spacer()
+            }
+            HStack(spacing: 28) {
+                Text(L("Frame Rate"))
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .frame(width: 64, alignment: .leading)
+                ForEach([24, 30, 60, 120], id: \.self) { option in
+                    Button {
+                        fps = option
+                        if option == 24 { is4K = true }
+                        applyFormat()
+                    } label: {
+                        Text((fps == option ? "• " : "") + "\(option)")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(fps == option ? .yellow : .white)
+                    }
+                }
+                Spacer()
+            }
+            if pipEnabled && (is4K || fps > 60) {
+                Text(L("Dual capture may step down to fit the hardware budget."))
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+        }
+        .padding(20)
+        .padding(.bottom, 24)
+        .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 10)
     }
 
     private func captureWithTimer() {
@@ -1018,20 +1099,12 @@ struct CameraView: View {
                         }
                         .foregroundStyle(pipEnabled ? .yellow : .white.opacity(0.9))
                     }
-                    Menu {
-                        ForEach([("720p · 30", Int32(1280), 30.0),
-                                 ("1080p · 24", Int32(1920), 24.0),
-                                 ("1080p · 30", Int32(1920), 30.0),
-                                 ("1080p · 60", Int32(1920), 60.0)], id: \.0) { option in
-                            Button(option.0) {
-                                qualityLabel = option.0
-                                model.applyQuality(maxDimension: option.1, fps: option.2)
-                            }
-                        }
+                    Button {
+                        showFormat = true
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: "video")
-                            Text(qualityLabel)
+                            Text("\(is4K ? "4K" : L("HD")) · \(fps)")
                                 .font(.caption2)
                         }
                         .foregroundStyle(.white.opacity(0.9))

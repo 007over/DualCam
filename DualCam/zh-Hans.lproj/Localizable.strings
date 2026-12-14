@@ -19,3 +19,8 @@
 "On" = "开";
 "Dual On" = "双摄开";
 "Dual Off" = "双摄关";
+"HD" = "高清";
+"Format" = "格式";
+"Resolution" = "分辨率";
+"Frame Rate" = "帧速率";
+"Dual capture may step down to fit the hardware budget." = "双摄时可能因硬件预算自动降档。";
