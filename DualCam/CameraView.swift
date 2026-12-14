@@ -788,7 +788,6 @@ struct CameraView: View {
                         }
                         .onEnded { _ in
                             zoomBase = zoom
-                        }
                         })
                     .onTapGesture { location in
                         focusPoint = location
