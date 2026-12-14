@@ -195,7 +195,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                 settings.flashMode = .on
             }
             var liveURL: URL?
-            if !pipEnabled, output.isLivePhotoCaptureEnabled {
+            if !pipEnabled, output.isLivePhotoCaptureSupported {
+                output.isLivePhotoCaptureEnabled = true
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("live-\(UUID().uuidString).mov")
                 settings.livePhotoMovieFileURL = url
@@ -386,12 +387,6 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         session.addOutputWithNoConnections(frontOutput)
         session.addOutputWithNoConnections(backPhotoOutput)
         session.addOutputWithNoConnections(frontPhotoOutput)
-        if backPhotoOutput.isLivePhotoCaptureSupported {
-            backPhotoOutput.isLivePhotoCaptureEnabled = true
-        }
-        if frontPhotoOutput.isLivePhotoCaptureSupported {
-            frontPhotoOutput.isLivePhotoCaptureEnabled = true
-        }
 
         guard let backPort = backInput.ports(for: .video,
                                              sourceDeviceType: backDevice.deviceType,
@@ -1276,6 +1271,34 @@ struct CameraView: View {
 
 
 /// In-app gallery of recorded videos, without leaving the tool.
+private struct GalleryThumb: View {
+    let asset: PHAsset
+    @State private var image: UIImage?
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFill()
+            } else {
+                Color.gray.opacity(0.18)
+            }
+        }
+        .onAppear {
+            guard image == nil else { return }
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .opportunistic
+            options.resizeMode = .fast
+            options.isNetworkAccessAllowed = true
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 240, height: 240),
+                contentMode: .aspectFill,
+                options: options) { img, _ in
+                if let img { DispatchQueue.main.async { image = img } }
+            }
+        }
+    }
+}
+
 private struct DualGalleryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var assets: [PHAsset] = []
@@ -1312,13 +1335,7 @@ private struct DualGalleryView: View {
                             }
                         } label: {
                             ZStack(alignment: .bottomTrailing) {
-                                if let image = thumbnails[asset.localIdentifier] {
-                                    Image(uiImage: image)
-                                        .resizable()
-                                        .scaledToFill()
-                                } else {
-                                    Color.white.opacity(0.08)
-                                }
+                                GalleryThumb(asset: asset)
                                 if asset.mediaType == .video {
                                     Text(durationText(asset.duration))
                                         .font(.caption2.monospacedDigit().weight(.semibold))
@@ -1346,7 +1363,6 @@ private struct DualGalleryView: View {
                                      && !selected.contains(asset.localIdentifier) ? 0.65 : 1)
                         }
                         .id(asset.localIdentifier)
-                        .onAppear { loadThumbnail(asset) }
                     }
                 }
             }
@@ -1447,26 +1463,6 @@ private struct DualGalleryView: View {
                 MediaViewerView(assets: displayed, startIndex: item.value)
             }
           }
-        }
-    }
-
-    private func loadThumbnail(_ asset: PHAsset) {
-        guard thumbnails[asset.localIdentifier] == nil else { return }
-        let thumbOptions = PHImageRequestOptions()
-        thumbOptions.deliveryMode = .highQualityFormat
-        thumbOptions.resizeMode = .exact
-        thumbOptions.isNetworkAccessAllowed = true
-        PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: CGSize(width: 400, height: 400),
-            contentMode: .aspectFill,
-            options: thumbOptions) { image, info in
-            let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-            if let image, !degraded {
-                DispatchQueue.main.async {
-                    thumbnails[asset.localIdentifier] = image
-                }
-            }
         }
     }
 
