@@ -1257,45 +1257,57 @@ private struct DualGalleryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var assets: [PHAsset] = []
     @State private var thumbnails: [String: UIImage] = [:]
-    @State private var playing: PHAsset?
+    @State private var viewingIndex: Int?
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 2),
+                                    GridItem(.flexible(), spacing: 2),
+                                    GridItem(.flexible(), spacing: 2)],
                           spacing: 2) {
-                    ForEach(assets, id: \.localIdentifier) { asset in
-                        Button { playing = asset } label: {
-                            ZStack(alignment: .bottomLeading) {
+                    ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { index, asset in
+                        Button { viewingIndex = index } label: {
+                            ZStack(alignment: .bottomTrailing) {
                                 if let image = thumbnails[asset.localIdentifier] {
                                     Image(uiImage: image)
                                         .resizable()
                                         .scaledToFill()
                                 } else {
-                                    Color.gray.opacity(0.3)
+                                    Color.white.opacity(0.08)
                                 }
-                                Text(durationText(asset.duration))
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.white)
-                                    .padding(4)
-                                    .shadow(radius: 2)
+                                if asset.mediaType == .video {
+                                    Text(durationText(asset.duration))
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(.black.opacity(0.45), in: Capsule())
+                                        .padding(5)
+                                }
                             }
-                            .aspectRatio(9 / 16, contentMode: .fill)
+                            .aspectRatio(1, contentMode: .fill)
                             .clipped()
                         }
                     }
                 }
             }
-            .navigationTitle(L("Videos"))
+            .background(.black)
+            .navigationTitle(L("Gallery"))
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(.black, for: .navigationBar)
+            .toolbarColorScheme(.dark, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(L("Done")) { dismiss() }
+                        .foregroundStyle(.white)
                 }
             }
             .onAppear(perform: load)
-            .fullScreenCover(item: $playing) { asset in
-                DualPlayerView(asset: asset)
+            .fullScreenCover(item: Binding(
+                get: { viewingIndex.map { GalleryIndex(value: $0) } },
+                set: { viewingIndex = $0?.value })) { item in
+                MediaViewerView(assets: assets, startIndex: item.value)
             }
         }
     }
@@ -1310,8 +1322,8 @@ private struct DualGalleryView: View {
             guard status == .authorized || status == .limited else { return }
             let options = PHFetchOptions()
             options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-            options.fetchLimit = 60
-            let result = PHAsset.fetchAssets(with: .video, options: options)
+            options.fetchLimit = 120
+            let result = PHAsset.fetchAssets(with: options)
             var found: [PHAsset] = []
             result.enumerateObjects { asset, _, _ in found.append(asset) }
             DispatchQueue.main.async {
@@ -1323,7 +1335,7 @@ private struct DualGalleryView: View {
                     thumbOptions.isNetworkAccessAllowed = true
                     PHImageManager.default().requestImage(
                         for: asset,
-                        targetSize: CGSize(width: 600, height: 1067),
+                        targetSize: CGSize(width: 400, height: 400),
                         contentMode: .aspectFill,
                         options: thumbOptions) { image, info in
                         let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
@@ -1333,6 +1345,109 @@ private struct DualGalleryView: View {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+private struct GalleryIndex: Identifiable {
+    let value: Int
+    var id: Int { value }
+}
+
+private struct MediaViewerView: View {
+    let assets: [PHAsset]
+    @State private var index: Int
+    @Environment(\.dismiss) private var dismiss
+
+    init(assets: [PHAsset], startIndex: Int) {
+        self.assets = assets
+        _index = State(initialValue: startIndex)
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            TabView(selection: $index) {
+                ForEach(Array(assets.enumerated()), id: \.element.localIdentifier) { page, asset in
+                    Group {
+                        if asset.mediaType == .video {
+                            DualPlayerView(asset: asset)
+                        } else {
+                            PhotoPageView(asset: asset)
+                        }
+                    }
+                    .tag(page)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            VStack {
+                HStack {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .background(.black.opacity(0.4), in: Circle())
+                    }
+                    Spacer()
+                    Text("\(index + 1) / \(assets.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                Spacer()
+            }
+        }
+        .statusBarHidden(true)
+    }
+}
+
+private struct PhotoPageView: View {
+    let asset: PHAsset
+    @State private var image: UIImage?
+    @State private var scale: CGFloat = 1
+    @State private var baseScale: CGFloat = 1
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .gesture(MagnificationGesture()
+                        .onChanged { value in
+                            scale = min(max(baseScale * value, 1), 5)
+                        }
+                        .onEnded { _ in baseScale = scale })
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            scale = scale > 1 ? 1 : 2.5
+                            baseScale = scale
+                        }
+                    }
+            } else {
+                ProgressView().tint(.white)
+            }
+        }
+        .onAppear {
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed = true
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: CGSize(width: 1600, height: 2400),
+                contentMode: .aspectFit,
+                options: options) { result, info in
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if let result, !degraded {
+                    DispatchQueue.main.async { image = result }
                 }
             }
         }
