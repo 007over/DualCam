@@ -658,9 +658,15 @@ private final class DualPreviewView: UIView {
         CATransaction.setAnimationTimingFunction(
             CAMediaTimingFunction(name: .easeInEaseOut))
         CATransaction.setCompletionBlock { [weak self] in
-            self?.animatingSwap = false
-            self?.setNeedsLayout()
-            self?.layoutIfNeeded()
+            guard let self else { return }
+            self.animatingSwap = false
+            // The expanded layer is on top full-screen; bring the PiP
+            // layer back above it or the small window stays hidden.
+            if let pipLayer = self.pipLayer {
+                self.layer.addSublayer(pipLayer)
+            }
+            self.setNeedsLayout()
+            self.layoutIfNeeded()
         }
         expanding.frame = bounds
         expanding.cornerRadius = 0
