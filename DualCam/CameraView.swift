@@ -921,14 +921,6 @@ struct CameraView: View {
         .onChange(of: scenePhase) { phase in
             if phase == .active { model.fetchLatestThumbnail() }
         }
-        .overlay(alignment: .top) {
-            if showFormat {
-                formatPicker
-                    .padding(.top, 104)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(.easeInOut(duration: 0.25), value: showFormat)
         .fullScreenCover(isPresented: $showGallery) {
             DualGalleryView()
         }
@@ -1006,9 +998,8 @@ struct CameraView: View {
             }
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-        .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
     }
 
     private func captureWithTimer() {
@@ -1142,9 +1133,14 @@ struct CameraView: View {
                 }
                 .padding(.vertical, 10)
                 .transition(.opacity.combined(with: .move(edge: .top)))
+                if showFormat {
+                    formatPicker
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
             }
         }
         .background(.black.opacity(0.45))
+        .animation(.easeInOut(duration: 0.25), value: showFormat)
     }
 
     private var zoomPills: some View {
