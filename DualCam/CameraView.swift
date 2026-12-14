@@ -1294,6 +1294,7 @@ private struct DualGalleryView: View {
 
     var body: some View {
         NavigationStack {
+          ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
                                          count: min(max(columns, 2), 6)),
@@ -1344,6 +1345,8 @@ private struct DualGalleryView: View {
                             .opacity(selecting && !selected.isEmpty
                                      && !selected.contains(asset.localIdentifier) ? 0.65 : 1)
                         }
+                        .id(asset.localIdentifier)
+                        .onAppear { loadThumbnail(asset) }
                     }
                 }
             }
@@ -1352,8 +1355,8 @@ private struct DualGalleryView: View {
                     Text(L("Library"))
                         .font(.largeTitle.bold())
                         .foregroundStyle(.black)
-                    if let first = displayed.last?.creationDate,
-                       let last = displayed.first?.creationDate {
+                    if let first = displayed.first?.creationDate,
+                       let last = displayed.last?.creationDate {
                         Text("\(first.formatted(date: .abbreviated, time: .omitted)) – \(last.formatted(date: .abbreviated, time: .omitted))")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.black.opacity(0.75))
@@ -1430,11 +1433,39 @@ private struct DualGalleryView: View {
                     ShareSheet(items: shareItems)
                 }
             }
-            .onAppear(perform: load)
+            .onAppear {
+                load()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                    if let last = displayed.last {
+                        proxy.scrollTo(last.localIdentifier, anchor: .bottom)
+                    }
+                }
+            }
             .fullScreenCover(item: Binding(
                 get: { viewingIndex.map { GalleryIndex(value: $0) } },
                 set: { viewingIndex = $0?.value })) { item in
                 MediaViewerView(assets: displayed, startIndex: item.value)
+            }
+          }
+        }
+    }
+
+    private func loadThumbnail(_ asset: PHAsset) {
+        guard thumbnails[asset.localIdentifier] == nil else { return }
+        let thumbOptions = PHImageRequestOptions()
+        thumbOptions.deliveryMode = .highQualityFormat
+        thumbOptions.resizeMode = .exact
+        thumbOptions.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImage(
+            for: asset,
+            targetSize: CGSize(width: 400, height: 400),
+            contentMode: .aspectFill,
+            options: thumbOptions) { image, info in
+            let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+            if let image, !degraded {
+                DispatchQueue.main.async {
+                    thumbnails[asset.localIdentifier] = image
+                }
             }
         }
     }
@@ -1497,31 +1528,12 @@ private struct DualGalleryView: View {
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
             guard status == .authorized || status == .limited else { return }
             let options = PHFetchOptions()
-            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-            options.fetchLimit = 120
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
             let result = PHAsset.fetchAssets(with: options)
             var found: [PHAsset] = []
             result.enumerateObjects { asset, _, _ in found.append(asset) }
             DispatchQueue.main.async {
                 assets = found
-                for asset in found {
-                    let thumbOptions = PHImageRequestOptions()
-                    thumbOptions.deliveryMode = .highQualityFormat
-                    thumbOptions.resizeMode = .exact
-                    thumbOptions.isNetworkAccessAllowed = true
-                    PHImageManager.default().requestImage(
-                        for: asset,
-                        targetSize: CGSize(width: 400, height: 400),
-                        contentMode: .aspectFill,
-                        options: thumbOptions) { image, info in
-                        let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                        if let image, !degraded {
-                            DispatchQueue.main.async {
-                                thumbnails[asset.localIdentifier] = image
-                            }
-                        }
-                    }
-                }
             }
         }
     }
