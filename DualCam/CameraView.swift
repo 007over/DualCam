@@ -101,6 +101,15 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// Movie outputs can leave the session stopped after a take on some
+    /// devices, freezing the preview on the last frame; restart it.
+    func resumePreview() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.configured, !self.session.isRunning else { return }
+            self.session.startRunning()
+        }
+    }
+
     func stop() {
         if isRecording { toggleRecording() }
         sessionQueue.async { [weak self] in
@@ -359,6 +368,7 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
             if self.finishingOutputs <= 0 {
                 self.isRecording = false
                 self.finishRecording()
+                self.resumePreview()
             }
         }
     }
@@ -381,6 +391,7 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
                                                                mainIsBack: mainIsBack, swapEvents: events)
             await MainActor.run {
                 self.isComposing = false
+                self.resumePreview()
                 if let composite {
                     self.saveToPhotos(composite)
                     try? FileManager.default.removeItem(at: backURL)
@@ -529,10 +540,20 @@ private final class DualPreviewView: UIView {
         didSet { setNeedsLayout() }
     }
 
+    private var lastMainLayer: AVCaptureVideoPreviewLayer?
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        let swapped = lastMainLayer != nil && lastMainLayer !== mainLayer
+        lastMainLayer = mainLayer
         CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        if swapped {
+            CATransaction.setAnimationDuration(0.35)
+            CATransaction.setAnimationTimingFunction(
+                CAMediaTimingFunction(name: .easeInEaseOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
         mainLayer?.frame = bounds
         pipLayer?.frame = pipFrame
         pipLayer?.cornerRadius = 18
@@ -658,6 +679,8 @@ struct CameraView: View {
             }
             .background(.black)
         }
+        .ignoresSafeArea()
+        .background(.black)
         .statusBarHidden(true)
         .onAppear {
             model.start()
