@@ -46,6 +46,9 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     private var photoImages: [Bool: UIImage] = [:]
     private var photoMainIsBack = true
     var flashOn = false
+    var pipEnabled = true
+    var targetMaxDimension: Int32 = 1920
+    var targetFPS: Double = 30
     private var configured = false
     private var finishingOutputs = 0
     private var backDeviceRef: AVCaptureDevice?
@@ -126,8 +129,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
 
     func toggleRecording() {
         if isRecording {
-            backOutput.stopRecording()
-            frontOutput.stopRecording()
+            if backOutput.isRecording { backOutput.stopRecording() }
+            if frontOutput.isRecording { frontOutput.stopRecording() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 AudioServicesPlaySystemSound(1118)
             }
@@ -141,7 +144,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             .appendingPathComponent("DualCam-rear-\(stamp).mov")
         let frontURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("DualCam-front-\(stamp).mov")
-        finishingOutputs = 2
+        finishingOutputs = pipEnabled ? 2 : 1
         finishedURLs = [:]
         recordingMainIsBack = mainIsBack
         recordingStart = Date()
@@ -151,6 +154,20 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         isRecording = true
         backOutput.startRecording(to: backURL, recordingDelegate: self)
         frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+    }
+
+    func applyQuality(maxDimension: Int32, fps: Double) {
+        targetMaxDimension = maxDimension
+        targetFPS = fps
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isRecording else { return }
+            if self.session.isRunning { self.session.stopRunning() }
+            self.teardown()
+            self.configured = self.configure()
+            if self.configured { self.session.startRunning() }
+            let ready = self.configured
+            self.onMain { self.isReady = ready }
+        }
     }
 
     func setTorch(on: Bool) {
@@ -168,7 +185,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         photoImages = [:]
         photoMainIsBack = mainIsBack
         AudioServicesPlaySystemSound(1108)
-        for (output, isBack) in [(backPhotoOutput, true), (frontPhotoOutput, false)] {
+        let outputs: [(AVCapturePhotoOutput, Bool)] = pipEnabled
+            ? [(backPhotoOutput, true), (frontPhotoOutput, false)]
+            : [(mainIsBack ? backPhotoOutput : frontPhotoOutput, mainIsBack)]
+        for (output, isBack) in outputs {
             let settings = AVCapturePhotoSettings()
             if isBack && flashOn && output.supportedFlashModes.contains(.on) {
                 settings.flashMode = .on
@@ -177,7 +197,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     if let image { self.photoImages[isBack] = image }
-                    if self.photoImages.count == 2 {
+                    if self.photoImages.count == (self.pipEnabled ? 2 : 1) {
                         self.saveCompositePhoto()
                     }
                 }
@@ -186,6 +206,20 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func saveCompositePhoto() {
+        if !pipEnabled, let single = photoImages.values.first {
+            photoImages = [:]
+            if let data = single.jpegData(compressionQuality: 0.92) {
+                PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
+                    guard status == .authorized || status == .limited else { return }
+                    PHPhotoLibrary.shared().performChanges {
+                        PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+                    } completionHandler: { success, _ in
+                        if success { DispatchQueue.main.async { self?.fetchLatestThumbnail() } }
+                    }
+                }
+            }
+            return
+        }
         guard let back = photoImages[true], let front = photoImages[false] else { return }
         photoImages = [:]
         let main = photoMainIsBack ? back : front
@@ -294,7 +328,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         // multi-cam formats for both cameras together exceed it, which
         // leaves a black preview and unusable outputs.
         var lastCost: Float = 0
-        for maxDimension: Int32 in [1920, 1280, 960, 640] {
+        for maxDimension: Int32 in [targetMaxDimension, 1280, 960, 640] where maxDimension <= targetMaxDimension {
             pickFormat(for: backDevice, maxDimension: maxDimension)
             pickFormat(for: frontDevice, maxDimension: maxDimension)
             if attemptConfigure(backDevice: backDevice, frontDevice: frontDevice) {
@@ -417,7 +451,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width <= maxDimension, dims.height <= maxDimension else { return false }
             return format.videoSupportedFrameRateRanges.contains {
-                $0.minFrameRate <= 30 && $0.maxFrameRate >= 30
+                $0.minFrameRate <= targetFPS && $0.maxFrameRate >= targetFPS
             }
         }
         let best = candidates.max { a, b in
@@ -429,8 +463,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         do {
             try device.lockForConfiguration()
             device.activeFormat = best
-            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
-            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
+            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
             device.unlockForConfiguration()
         } catch {
             // Keep the device default format; the session may still work.
@@ -684,6 +718,7 @@ private struct DualPreview: UIViewRepresentable {
     let model: DualCameraModel
     let pipFrame: CGRect
     let mainIsBack: Bool
+    var pipVisible: Bool = true
 
     func makeUIView(context: Context) -> DualPreviewView {
         let view = DualPreviewView()
@@ -700,6 +735,7 @@ private struct DualPreview: UIViewRepresentable {
         uiView.mainLayer = newMain
         uiView.pipLayer = newPip
         uiView.pipFrame = pipFrame
+        newPip.isHidden = !pipVisible
         if swapped {
             uiView.animateSwap(expanding: newMain, shrinking: newPip)
         } else {
@@ -727,7 +763,9 @@ struct CameraView: View {
     @State private var mainIsBack = true
     @State private var showGallery = false
     @State private var torchOn = false
-    @State private var isPhotoMode = false
+    @State private var isPhotoMode = true
+    @State private var pipEnabled = false
+    @State private var qualityLabel = "1080p · 30"
     @State private var showGrid = false
     @State private var timerSeconds = 0
     @State private var countdown: Int?
@@ -739,7 +777,7 @@ struct CameraView: View {
             let pipHeight = pipWidth * 16 / 9
             let pipFrame = pipFrame(in: geo.size, width: pipWidth, height: pipHeight)
             ZStack {
-                DualPreview(model: model, pipFrame: pipFrame, mainIsBack: mainIsBack)
+                DualPreview(model: model, pipFrame: pipFrame, mainIsBack: mainIsBack, pipVisible: pipEnabled)
                     .ignoresSafeArea()
                 Color.clear
                     .contentShape(Rectangle())
@@ -777,6 +815,7 @@ struct CameraView: View {
                         .shadow(radius: 8)
                 }
                 // Draggable PiP window.
+                if pipEnabled {
                 Color.clear
                     .frame(width: pipFrame.width, height: pipFrame.height)
                     .contentShape(Rectangle())
@@ -790,9 +829,10 @@ struct CameraView: View {
                             pipCenter = CGPoint(
                                 x: min(max(value.location.x, pipFrame.width / 2 + 8),
                                        geo.size.width - pipFrame.width / 2 - 8),
-                                y: min(max(value.location.y, pipFrame.height / 2 + 116),
+                                y: min(max(value.location.y, pipFrame.height / 2 + 112),
                                        geo.size.height - pipFrame.height / 2 - 190))
                         })
+                }
                 VStack(spacing: 0) {
                     topBar
                     Spacer()
@@ -814,6 +854,22 @@ struct CameraView: View {
                             .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
                             .padding(.horizontal, 24)
                             .padding(.bottom, 12)
+                    }
+                    if model.isRecording {
+                        HStack {
+                            Spacer()
+                            Button {
+                                model.flashOn = torchOn
+                                model.capturePhoto(mainIsBack: mainIsBack)
+                            } label: {
+                                Circle()
+                                    .fill(.white)
+                                    .frame(width: 44, height: 44)
+                                    .overlay(Circle().strokeBorder(.white.opacity(0.6), lineWidth: 3).padding(-4))
+                            }
+                            .padding(.trailing, 28)
+                            .padding(.bottom, 10)
+                        }
                     }
                     VStack(spacing: 0) {
                         zoomPills
@@ -867,7 +923,7 @@ struct CameraView: View {
 
     private func pipFrame(in size: CGSize, width: CGFloat, height: CGFloat) -> CGRect {
         let center = pipCenter ?? CGPoint(x: size.width - width / 2 - 16,
-                                          y: 124 + height / 2)
+                                          y: 112 + height / 2)
         return CGRect(x: center.x - width / 2, y: center.y - height / 2,
                       width: width, height: height)
     }
@@ -938,6 +994,35 @@ struct CameraView: View {
                         .foregroundStyle(timerSeconds > 0 ? .yellow : .white.opacity(0.9))
                     }
                     Button {
+                        pipEnabled.toggle()
+                        model.pipEnabled = pipEnabled
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: "rectangle.on.rectangle")
+                            Text(pipEnabled ? L("Dual On") : L("Dual Off"))
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(pipEnabled ? .yellow : .white.opacity(0.9))
+                    }
+                    Menu {
+                        ForEach([("720p · 30", Int32(1280), 30.0),
+                                 ("1080p · 24", Int32(1920), 24.0),
+                                 ("1080p · 30", Int32(1920), 30.0),
+                                 ("1080p · 60", Int32(1920), 60.0)], id: \.0) { option in
+                            Button(option.0) {
+                                qualityLabel = option.0
+                                model.applyQuality(maxDimension: option.1, fps: option.2)
+                            }
+                        }
+                    } label: {
+                        VStack(spacing: 3) {
+                            Image(systemName: "video")
+                            Text(qualityLabel)
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(.white.opacity(0.9))
+                    }
+                    Button {
                         showGrid.toggle()
                     } label: {
                         VStack(spacing: 3) {
@@ -980,8 +1065,12 @@ struct CameraView: View {
                 Button {
                     if mode == L("Video") {
                         isPhotoMode = false
+                        pipEnabled = true
+                        model.pipEnabled = true
                     } else if mode == L("Photo") {
                         isPhotoMode = true
+                        pipEnabled = false
+                        model.pipEnabled = false
                     } else {
                         showModeToast = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {

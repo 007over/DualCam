@@ -17,3 +17,5 @@
 "Photo library access was denied; the recording was not saved." = "相册权限被拒绝，录像未保存。";
 "Off" = "关";
 "On" = "开";
+"Dual On" = "双摄开";
+"Dual Off" = "双摄关";
