@@ -1520,9 +1520,21 @@ private struct GalleryThumb: View {
     }
 }
 
-private final class GalleryCache {
+private final class GalleryCache: NSObject, PHPhotoLibraryChangeObserver {
     static let shared = GalleryCache()
+    static let changedNotification = Notification.Name("GalleryCacheChanged")
     var assets: [PHAsset] = []
+    override init() {
+        super.init()
+        PHPhotoLibrary.shared().register(self)
+    }
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        refresh()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(
+                name: GalleryCache.changedNotification, object: nil)
+        }
+    }
     func refresh() {
         DispatchQueue.global(qos: .userInitiated).async {
             let options = PHFetchOptions()
@@ -1925,6 +1937,10 @@ private struct DualGalleryView: View {
                 }
             }
             .onAppear {
+                load()
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: GalleryCache.changedNotification)) { _ in
                 load()
             }
             .fullScreenCover(item: Binding(
