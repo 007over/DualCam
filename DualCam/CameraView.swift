@@ -1839,7 +1839,7 @@ private struct DualGalleryView: View {
                 onCopy: { index in copyAsset(displayed[index]) },
                 onDuplicate: { index in duplicateAsset(displayed[index]) },
                 onHide: { index in hideAsset(displayed[index]) },
-                bottomInset: selecting ? 72 : 0)
+                bottomInset: selecting ? 8 : 0)
             .safeAreaInset(edge: .top) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L("Library"))
@@ -2103,7 +2103,7 @@ private struct MediaViewerView: View {
                             if asset.mediaType == .video {
                                 DualPlayerView(asset: asset)
                             } else {
-                                PhotoPageView(asset: asset) {
+                                PhotoPageView(asset: asset, immersive: immersive) {
                                     withAnimation(.easeInOut(duration: 0.25)) { immersive.toggle() }
                                 }
                             }
@@ -2114,11 +2114,9 @@ private struct MediaViewerView: View {
                 }
                 .scrollTargetLayout()
             }
-            .padding(.horizontal, immersive ? 0 : 14)
-            .padding(.top, immersive ? 0 : 96)
-            .padding(.bottom, immersive ? 0 : 158)
-            .clipShape(RoundedRectangle(cornerRadius: immersive ? 0 : 28))
-            .animation(.easeInOut(duration: 0.25), value: immersive)
+            .scaleEffect(immersive ? 1 : 0.94)
+            .offset(y: immersive ? 0 : -34)
+            .animation(.easeInOut(duration: 0.28), value: immersive)
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: Binding(
                 get: { index },
@@ -2556,6 +2554,7 @@ private struct LivePhotoRepresentable: UIViewRepresentable {
 
 private struct PhotoPageView: View {
     let asset: PHAsset
+    var immersive: Bool = true
     var onTap: () -> Void = {}
     @State private var image: UIImage?
     @State private var livePhoto: PHLivePhoto?
@@ -2564,7 +2563,7 @@ private struct PhotoPageView: View {
 
     var body: some View {
         ZStack {
-            Color.black
+            if immersive { Color.black }
             if let livePhoto {
                 LivePhotoRepresentable(livePhoto: livePhoto)
                     .onTapGesture { onTap() }
@@ -2572,6 +2571,8 @@ private struct PhotoPageView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
+                    .clipShape(RoundedRectangle(
+                        cornerRadius: immersive ? 0 : 24))
                     .scaleEffect(scale)
                     .gesture(MagnificationGesture()
                         .onChanged { value in
