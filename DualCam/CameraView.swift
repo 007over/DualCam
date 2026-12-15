@@ -1263,7 +1263,7 @@ struct CameraView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(.black.opacity(0.45), in: Capsule())
+                        .background(.white.opacity(0.9), in: Capsule())
                     }
                 } else if model.isComposing {
                     HStack(spacing: 6) {
@@ -1628,6 +1628,7 @@ private struct GalleryCollectionView: UIViewRepresentable {
     var onCopy: (Int) -> Void = { _ in }
     var onDuplicate: (Int) -> Void = { _ in }
     var onHide: (Int) -> Void = { _ in }
+    var bottomInset: CGFloat = 0
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -1654,6 +1655,8 @@ private struct GalleryCollectionView: UIViewRepresentable {
             || coordinator.parent.selected != selected
         coordinator.parent = self
         coordinator.assets = assets
+        view.contentInset.bottom = bottomInset
+        view.verticalScrollIndicatorInsets.bottom = bottomInset
         if let layout = view.collectionViewLayout as? UICollectionViewFlowLayout {
             let width = view.bounds.width > 0 ? view.bounds.width : UIScreen.main.bounds.width
             let side = (width - CGFloat(columns - 1) * 2) / CGFloat(columns)
@@ -1826,7 +1829,8 @@ private struct DualGalleryView: View {
                 onShare: { index in shareAssets([displayed[index]]) },
                 onCopy: { index in copyAsset(displayed[index]) },
                 onDuplicate: { index in duplicateAsset(displayed[index]) },
-                onHide: { index in hideAsset(displayed[index]) })
+                onHide: { index in hideAsset(displayed[index]) },
+                bottomInset: selecting ? 72 : 0)
             .safeAreaInset(edge: .top) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L("Library"))
@@ -2081,7 +2085,7 @@ private struct MediaViewerView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            (immersive ? Color.black : Color.white).ignoresSafeArea()
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 0) {
                     ForEach(Array(assets.enumerated()),
@@ -2129,10 +2133,10 @@ private struct MediaViewerView: View {
         .statusBarHidden(immersive)
         .onAppear {
             loadThumbnails()
-            isFavorite = current?.isFavorite ?? false
+            syncFavorite()
         }
         .onChange(of: index) { _ in
-            isFavorite = current?.isFavorite ?? false
+            syncFavorite()
         }
         .sheet(isPresented: $editing) {
             if let current {
@@ -2153,12 +2157,22 @@ private struct MediaViewerView: View {
         }
     }
 
+    private func syncFavorite() {
+        guard let current else { return }
+        let fresh = PHAsset.fetchAssets(
+            withLocalIdentifiers: [current.localIdentifier], options: nil).firstObject
+        if let fresh {
+            assets[index] = fresh
+            isFavorite = fresh.isFavorite
+        }
+    }
+
     private var chrome: some View {
         VStack(spacing: 0) {
             // top gradient placeholder
             HStack {
                 chromeButton("chevron.left") { dismiss() }
-                    .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+                    .background(.white.opacity(0.85), in: Circle())
                 Spacer()
                 if let date = current?.creationDate {
                     VStack(spacing: 1) {
@@ -2166,12 +2180,12 @@ private struct MediaViewerView: View {
                             .font(.subheadline.weight(.semibold))
                         Text(date, format: .dateTime.hour().minute())
                             .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.75))
+                            .foregroundStyle(.black.opacity(0.6))
                     }
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.65), radius: 5, y: 1)
-                    .padding(.horizontal, 22)
+                    .foregroundStyle(.black)
+                    .padding(.horizontal, 30)
                     .padding(.vertical, 7)
+                    .background(.white.opacity(0.85), in: Capsule())
                 }
                 Spacer()
                 Color.clear.frame(width: 44, height: 44)
@@ -2183,6 +2197,7 @@ private struct MediaViewerView: View {
             filmstrip
             HStack {
                 chromeButton("square.and.arrow.up") { shareCurrent() }
+                    .background(.white.opacity(0.9), in: Circle())
                 Spacer()
                 HStack(spacing: 34) {
                     chromeButton(isFavorite ? "heart.fill" : "heart") {
@@ -2198,6 +2213,7 @@ private struct MediaViewerView: View {
                 .background(.black.opacity(0.45), in: Capsule())
                 Spacer()
                 chromeButton("trash") { deleteCurrent() }
+                    .background(.white.opacity(0.9), in: Circle())
             }
             .padding(.horizontal, 18)
             .padding(.top, 12)
@@ -2209,7 +2225,7 @@ private struct MediaViewerView: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.title3)
-                .foregroundStyle(.white)
+                .foregroundStyle(.black)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         }
@@ -2239,7 +2255,7 @@ private struct MediaViewerView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 5))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 5)
-                                    .strokeBorder(.white, lineWidth: page == index ? 2 : 0))
+                                    .strokeBorder(.black, lineWidth: page == index ? 2 : 0))
                         }
                         .buttonStyle(.plain)
                         .id(page)
