@@ -193,6 +193,15 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             self.teardown()
             self.configured = self.configure()
             if self.configured { self.session.startRunning() }
+            // Entering slow motion from the virtual lens stalls the preview
+            // on the first configure; a second identical configure (what
+            // re-tapping the format did manually) clears it.
+            if self.slowMotion {
+                if self.session.isRunning { self.session.stopRunning() }
+                self.teardown()
+                self.configured = self.configure()
+                if self.configured { self.session.startRunning() }
+            }
             let ready = self.configured
             self.onMain { self.isReady = ready }
         }
