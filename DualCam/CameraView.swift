@@ -940,7 +940,8 @@ private struct DualPreview: UIViewRepresentable {
         uiView.pipLayer = newPip
         uiView.pipFrame = pipFrame
         newPip.isHidden = !pipVisible
-        if swapped {
+        newMain.isHidden = false
+        if swapped && pipVisible {
             uiView.animateSwap(expanding: newMain, shrinking: newPip)
         } else {
             if uiView.layer.sublayers?.last !== newPip {
@@ -1621,6 +1622,8 @@ private struct GalleryCollectionView: UIViewRepresentable {
     let selecting: Bool
     let selected: Set<String>
     let onTap: (Int) -> Void
+    var onDelete: (Int) -> Void = { _ in }
+    var onFavorite: (Int) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -1643,6 +1646,8 @@ private struct GalleryCollectionView: UIViewRepresentable {
         let assetsChanged = coordinator.assets.count != assets.count
             || coordinator.assets.last?.localIdentifier != assets.last?.localIdentifier
             || coordinator.assets.first?.localIdentifier != assets.first?.localIdentifier
+        let selectionChanged = coordinator.parent.selecting != selecting
+            || coordinator.parent.selected != selected
         coordinator.parent = self
         coordinator.assets = assets
         if let layout = view.collectionViewLayout as? UICollectionViewFlowLayout {
@@ -1661,7 +1666,7 @@ private struct GalleryCollectionView: UIViewRepresentable {
                                       at: .bottom, animated: false)
                 }
             }
-        } else {
+        } else if selectionChanged {
             view.reloadData()
         }
     }
@@ -1689,6 +1694,26 @@ private struct GalleryCollectionView: UIViewRepresentable {
         func collectionView(_ view: UICollectionView,
                             didSelectItemAt indexPath: IndexPath) {
             parent.onTap(indexPath.item)
+        }
+        func collectionView(_ view: UICollectionView,
+                            contextMenuConfigurationForItemAt indexPath: IndexPath,
+                            point: CGPoint) -> UIContextMenuConfiguration? {
+            guard assets.indices.contains(indexPath.item) else { return nil }
+            let asset = assets[indexPath.item]
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+                UIMenu(children: [
+                    UIAction(title: asset.isFavorite ? "取消收藏" : "收藏",
+                             image: UIImage(systemName: asset.isFavorite
+                                            ? "heart.slash" : "heart")) { _ in
+                        self.parent.onFavorite(indexPath.item)
+                    },
+                    UIAction(title: "删除",
+                             image: UIImage(systemName: "trash"),
+                             attributes: .destructive) { _ in
+                        self.parent.onDelete(indexPath.item)
+                    },
+                ])
+            }
         }
         func collectionView(_ view: UICollectionView,
                             prefetchItemsAt indexPaths: [IndexPath]) {
@@ -1753,7 +1778,9 @@ private struct DualGalleryView: View {
                     } else {
                         viewingIndex = index
                     }
-                })
+                },
+                onDelete: { index in deleteAssets([displayed[index]]) },
+                onFavorite: { index in toggleFavorite(displayed[index]) })
             .safeAreaInset(edge: .top) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L("Library"))
@@ -1824,7 +1851,7 @@ private struct DualGalleryView: View {
                         }
                         .disabled(selected.isEmpty)
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(.black)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 14)
                     .background(.white.opacity(0.95))
@@ -1845,6 +1872,28 @@ private struct DualGalleryView: View {
                 set: { viewingIndex = $0?.value })) { item in
                 MediaViewerView(assets: displayed, startIndex: item.value)
             }
+        }
+    }
+
+    private func deleteAssets(_ targets: [PHAsset]) {
+        guard !targets.isEmpty else { return }
+        let ids = Set(targets.map(\.localIdentifier))
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest.deleteAssets(targets as NSArray)
+        } completionHandler: { success, _ in
+            guard success else { return }
+            DispatchQueue.main.async {
+                assets.removeAll { ids.contains($0.localIdentifier) }
+                GalleryCache.shared.assets.removeAll { ids.contains($0.localIdentifier) }
+            }
+        }
+    }
+
+    private func toggleFavorite(_ asset: PHAsset) {
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest(for: asset).isFavorite = !asset.isFavorite
+        } completionHandler: { success, _ in
+            if success { DispatchQueue.main.async { load() } }
         }
     }
 
