@@ -1547,19 +1547,28 @@ private struct DualGalleryView: View {
     @State private var shareItems: [Any]?
     @State private var showFavoritesOnly = false
     @State private var positioned = false
+    @State private var windowCount = 300
 
     init() {
         _assets = State(initialValue: GalleryCache.shared.assets)
     }
 
     private var displayed: [PHAsset] {
-        showFavoritesOnly ? assets.filter(\.isFavorite) : assets
+        let all = showFavoritesOnly ? assets.filter(\.isFavorite) : assets
+        return Array(all.suffix(windowCount))
+    }
+    private var hasMore: Bool {
+        (showFavoritesOnly ? assets.filter(\.isFavorite).count : assets.count) > windowCount
     }
 
     var body: some View {
         NavigationStack {
           ScrollViewReader { proxy in
             ScrollView {
+                if hasMore {
+                    Color.clear.frame(height: 1)
+                        .onAppear { windowCount += 600 }
+                }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
                                          count: min(max(columns, 2), 6)),
                           spacing: 2) {
