@@ -1655,8 +1655,17 @@ private struct GalleryCollectionView: UIViewRepresentable {
             || coordinator.parent.selected != selected
         coordinator.parent = self
         coordinator.assets = assets
-        view.contentInset.bottom = bottomInset
-        view.verticalScrollIndicatorInsets.bottom = bottomInset
+        if abs(view.contentInset.bottom - bottomInset) > 0.5 {
+            view.contentInset.bottom = bottomInset
+            view.verticalScrollIndicatorInsets.bottom = bottomInset
+            if bottomInset > 0, !assets.isEmpty {
+                DispatchQueue.main.async {
+                    view.scrollToItem(
+                        at: IndexPath(item: assets.count - 1, section: 0),
+                        at: .bottom, animated: true)
+                }
+            }
+        }
         if let layout = view.collectionViewLayout as? UICollectionViewFlowLayout {
             let width = view.bounds.width > 0 ? view.bounds.width : UIScreen.main.bounds.width
             let side = (width - CGFloat(columns - 1) * 2) / CGFloat(columns)
@@ -2105,6 +2114,11 @@ private struct MediaViewerView: View {
                 }
                 .scrollTargetLayout()
             }
+            .padding(.horizontal, immersive ? 0 : 14)
+            .padding(.top, immersive ? 0 : 96)
+            .padding(.bottom, immersive ? 0 : 158)
+            .clipShape(RoundedRectangle(cornerRadius: immersive ? 0 : 28))
+            .animation(.easeInOut(duration: 0.25), value: immersive)
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: Binding(
                 get: { index },
@@ -2210,7 +2224,7 @@ private struct MediaViewerView: View {
                 }
                 .padding(.horizontal, 24)
                 .padding(.vertical, 6)
-                .background(.black.opacity(0.45), in: Capsule())
+                .background(.white.opacity(0.9), in: Capsule())
                 Spacer()
                 chromeButton("trash") { deleteCurrent() }
                     .background(.white.opacity(0.9), in: Circle())
