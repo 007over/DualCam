@@ -1529,6 +1529,7 @@ private struct DualGalleryView: View {
     @State private var selected: Set<String> = []
     @State private var shareItems: [Any]?
     @State private var showFavoritesOnly = false
+    @State private var positioned = false
 
     private var displayed: [PHAsset] {
         showFavoritesOnly ? assets.filter(\.isFavorite) : assets
@@ -1668,11 +1669,15 @@ private struct DualGalleryView: View {
                     ShareSheet(items: shareItems)
                 }
             }
+            .opacity(positioned ? 1 : 0)
             .onAppear {
                 load()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                     if let last = displayed.last {
                         proxy.scrollTo(last.localIdentifier, anchor: .bottom)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        positioned = true
                     }
                 }
             }
