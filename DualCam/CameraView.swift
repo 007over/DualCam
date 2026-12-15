@@ -166,8 +166,14 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         isRecording = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
             guard let self, self.isRecording else { return }
-            self.backOutput.startRecording(to: backURL, recordingDelegate: self)
-            self.frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+            if self.pipEnabled {
+                self.backOutput.startRecording(to: backURL, recordingDelegate: self)
+                self.frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+            } else if self.mainIsBack {
+                self.backOutput.startRecording(to: backURL, recordingDelegate: self)
+            } else {
+                self.frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+            }
         }
     }
 
@@ -514,7 +520,9 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Session setup (session queue)
 
     private func configure() -> Bool {
-        guard let backDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+        guard let backDevice = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let frontDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         else {
             reportError(L("Could not find both front and rear cameras."))
@@ -1130,7 +1138,12 @@ struct CameraView: View {
             SettingsView()
         }
         .fullScreenCover(isPresented: $showGallery) {
-            DualGalleryView()
+            let assets = GalleryCache.shared.assets
+            if assets.isEmpty {
+                DualGalleryView()
+            } else {
+                MediaViewerView(assets: assets, startIndex: assets.count - 1)
+            }
         }
     }
 
