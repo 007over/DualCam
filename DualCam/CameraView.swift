@@ -2132,7 +2132,6 @@ private struct MediaViewerView: View {
                 }
                 .scrollTargetLayout()
             }
-            .drawingGroup()
             .scaleEffect(immersive ? 1 : 0.94)
             .offset(y: immersive ? 0 : -34)
             .animation(.easeInOut(duration: 0.28), value: immersive)
