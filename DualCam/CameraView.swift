@@ -2112,6 +2112,7 @@ private struct MediaViewerView: View {
     var body: some View {
         ZStack {
             (immersive ? Color.black : Color.white).ignoresSafeArea()
+                .animation(.easeInOut(duration: 0.28), value: immersive)
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 0) {
                     ForEach(Array(assets.enumerated()),
@@ -2131,6 +2132,7 @@ private struct MediaViewerView: View {
                 }
                 .scrollTargetLayout()
             }
+            .drawingGroup()
             .scaleEffect(immersive ? 1 : 0.94)
             .offset(y: immersive ? 0 : -34)
             .animation(.easeInOut(duration: 0.28), value: immersive)
@@ -2588,8 +2590,7 @@ private struct PhotoPageView: View {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
-                    .clipShape(RoundedRectangle(
-                        cornerRadius: immersive ? 0 : 24))
+                    .clipShape(RoundedRectangle(cornerRadius: 24))
                     .scaleEffect(scale)
                     .gesture(MagnificationGesture()
                         .onChanged { value in
