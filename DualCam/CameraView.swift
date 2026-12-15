@@ -1641,6 +1641,7 @@ private struct GalleryCollectionView: UIViewRepresentable {
         view.dataSource = context.coordinator
         view.delegate = context.coordinator
         view.prefetchDataSource = context.coordinator
+        view.scrollsToTop = false
         view.register(GalleryCell.self, forCellWithReuseIdentifier: GalleryCell.reuseID)
         context.coordinator.collectionView = view
         return view
