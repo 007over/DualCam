@@ -37,6 +37,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     @Published var debugInfo = ""
 
     let session = AVCaptureMultiCamSession()
+    let singleSession = AVCaptureSession()
+    var activeSession: AVCaptureSession {
+        singleBackOnly ? singleSession : session
+    }
     let backPreviewLayer = AVCaptureVideoPreviewLayer()
     let frontPreviewLayer = AVCaptureVideoPreviewLayer()
 
@@ -115,8 +119,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                 if !self.configured {
                     self.configured = self.configure()
                 }
-                if self.configured && !self.session.isRunning {
-                    self.session.startRunning()
+                if self.configured && !self.activeSession.isRunning {
+                    self.activeSession.startRunning()
                 }
                 let ready = self.configured
                 self.onMain { self.isReady = ready }
@@ -128,16 +132,16 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     /// devices, freezing the preview on the last frame; restart it.
     func resumePreview() {
         sessionQueue.async { [weak self] in
-            guard let self, self.configured, !self.session.isRunning else { return }
-            self.session.startRunning()
+            guard let self, self.configured, !self.activeSession.isRunning else { return }
+            self.activeSession.startRunning()
         }
     }
 
     func stop() {
         if isRecording { toggleRecording() }
         sessionQueue.async { [weak self] in
-            guard let self, self.session.isRunning else { return }
-            self.session.stopRunning()
+            guard let self, self.activeSession.isRunning else { return }
+            self.activeSession.stopRunning()
         }
     }
 
@@ -189,19 +193,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         targetFPS = fps
         sessionQueue.async { [weak self] in
             guard let self, !self.isRecording else { return }
-            if self.session.isRunning { self.session.stopRunning() }
+            if self.activeSession.isRunning { self.activeSession.stopRunning() }
             self.teardown()
             self.configured = self.configure()
-            if self.configured { self.session.startRunning() }
-            // Entering slow motion from the virtual lens stalls the preview
-            // on the first configure; a second identical configure (what
-            // re-tapping the format did manually) clears it.
-            if self.slowMotion {
-                if self.session.isRunning { self.session.stopRunning() }
-                self.teardown()
-                self.configured = self.configure()
-                if self.configured { self.session.startRunning() }
-            }
+            if self.configured { self.activeSession.startRunning() }
             let ready = self.configured
             self.onMain { self.isReady = ready }
         }
@@ -212,10 +207,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         pipEnabled = enabled
         sessionQueue.async { [weak self] in
             guard let self, !self.isRecording, self.configured else { return }
-            if self.session.isRunning { self.session.stopRunning() }
+            if self.activeSession.isRunning { self.activeSession.stopRunning() }
             self.teardown()
             self.configured = self.configure()
-            if self.configured { self.session.startRunning() }
+            if self.configured { self.activeSession.startRunning() }
             let ready = self.configured
             self.onMain { self.isReady = ready }
         }
@@ -226,10 +221,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         backLensType = type
         sessionQueue.async { [weak self] in
             guard let self, !self.isRecording else { return }
-            if self.session.isRunning { self.session.stopRunning() }
+            if self.activeSession.isRunning { self.activeSession.stopRunning() }
             self.teardown()
             self.configured = self.configure()
-            if self.configured { self.session.startRunning() }
+            if self.configured { self.activeSession.startRunning() }
             let ready = self.configured
             self.onMain { self.isReady = ready }
         }
@@ -560,6 +555,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Session setup (session queue)
 
     private func configure() -> Bool {
+        backPreviewLayer.setSessionWithNoConnection(activeSession)
+        if !singleBackOnly {
+            frontPreviewLayer.setSessionWithNoConnection(session)
+        }
         guard let backDevice = (useVirtualLens
                 ? AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
                 : AVCaptureDevice.default(backLensType, for: .video, position: .back))
@@ -596,34 +595,36 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func teardown() {
-        session.beginConfiguration()
-        for input in session.inputs { session.removeInput(input) }
-        for output in session.outputs { session.removeOutput(output) }
-        session.commitConfiguration()
+        for sess in [session as AVCaptureSession, singleSession] {
+            sess.beginConfiguration()
+            for input in sess.inputs { sess.removeInput(input) }
+            for output in sess.outputs { sess.removeOutput(output) }
+            sess.commitConfiguration()
+        }
     }
 
     private func attemptConfigure(backDevice: AVCaptureDevice, frontDevice: AVCaptureDevice) -> Bool {
-        session.beginConfiguration()
-        session.sessionPreset = .inputPriority
+        activeSession.beginConfiguration()
+        activeSession.sessionPreset = .inputPriority
 
         guard let backInput = try? AVCaptureDeviceInput(device: backDevice),
               let frontInput = try? AVCaptureDeviceInput(device: frontDevice),
-              session.canAddInput(backInput),
-              singleBackOnly || session.canAddInput(frontInput),
-              session.canAddOutput(backOutput),
-              singleBackOnly || session.canAddOutput(frontOutput),
-              slowMotion || session.canAddOutput(backPhotoOutput),
-              singleBackOnly || session.canAddOutput(frontPhotoOutput)
+              activeSession.canAddInput(backInput),
+              singleBackOnly || activeSession.canAddInput(frontInput),
+              activeSession.canAddOutput(backOutput),
+              singleBackOnly || activeSession.canAddOutput(frontOutput),
+              slowMotion || activeSession.canAddOutput(backPhotoOutput),
+              singleBackOnly || activeSession.canAddOutput(frontPhotoOutput)
         else {
-            session.commitConfiguration()
+            activeSession.commitConfiguration()
             return false
         }
-        session.addInputWithNoConnections(backInput)
-        if !singleBackOnly { session.addInputWithNoConnections(frontInput) }
-        session.addOutputWithNoConnections(backOutput)
-        if !singleBackOnly { session.addOutputWithNoConnections(frontOutput) }
-        if !slowMotion { session.addOutputWithNoConnections(backPhotoOutput) }
-        if !singleBackOnly { session.addOutputWithNoConnections(frontPhotoOutput) }
+        activeSession.addInputWithNoConnections(backInput)
+        if !singleBackOnly { activeSession.addInputWithNoConnections(frontInput) }
+        activeSession.addOutputWithNoConnections(backOutput)
+        if !singleBackOnly { activeSession.addOutputWithNoConnections(frontOutput) }
+        if !slowMotion { activeSession.addOutputWithNoConnections(backPhotoOutput) }
+        if !singleBackOnly { activeSession.addOutputWithNoConnections(frontPhotoOutput) }
         if !slowMotion, backPhotoOutput.isLivePhotoCaptureSupported {
             backPhotoOutput.isLivePhotoCaptureEnabled = true
         }
@@ -639,7 +640,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                                                sourceDeviceType: frontDevice.deviceType,
                                                sourceDevicePosition: frontDevice.position).first
         else {
-            session.commitConfiguration()
+            activeSession.commitConfiguration()
             return false
         }
         var wired = true
@@ -669,17 +670,17 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         // fanned out to both movie outputs reliably across devices.
         if let mic = AVCaptureDevice.default(for: .audio),
            let micInput = try? AVCaptureDeviceInput(device: mic),
-           session.canAddInput(micInput) {
-            session.addInputWithNoConnections(micInput)
+           activeSession.canAddInput(micInput) {
+            activeSession.addInputWithNoConnections(micInput)
             if let micPort = micInput.ports.first(where: { $0.mediaType == .audio }) {
                 let connection = AVCaptureConnection(inputPorts: [micPort], output: backOutput)
-                if session.canAddConnection(connection) {
-                    session.addConnection(connection)
+                if activeSession.canAddConnection(connection) {
+                    activeSession.addConnection(connection)
                 }
             }
         }
-        session.commitConfiguration()
-        return wired && session.hardwareCost <= 1.0
+        activeSession.commitConfiguration()
+        return wired && (singleBackOnly || session.hardwareCost <= 1.0)
     }
 
     @discardableResult
@@ -694,8 +695,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = mirrored
         }
-        guard session.canAddConnection(connection) else { return nil }
-        session.addConnection(connection)
+        guard activeSession.canAddConnection(connection) else { return nil }
+        activeSession.addConnection(connection)
         return connection
     }
 
@@ -710,13 +711,13 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             connection.automaticallyAdjustsVideoMirroring = false
             connection.isVideoMirrored = mirrored
         }
-        guard session.canAddConnection(connection) else { return nil }
-        session.addConnection(connection)
+        guard activeSession.canAddConnection(connection) else { return nil }
+        activeSession.addConnection(connection)
         return connection
     }
 
     /// Largest multi-cam format at or below `maxDimension` that runs at
-    /// 30 fps. Must be set before the device input joins the session.
+    /// 30 fps. Must be set before the device input joins the activeSession.
     private func pickFormat(for device: AVCaptureDevice, maxDimension: Int32) {
         let candidates = device.formats.filter { format in
             guard singleBackOnly || format.isMultiCamSupported else { return false }
