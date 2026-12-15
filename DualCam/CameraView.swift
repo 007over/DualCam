@@ -495,6 +495,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func fetchLatestThumbnail() {
+        GalleryCache.shared.refresh()
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.fetchLimit = 1
@@ -1518,6 +1519,22 @@ private struct GalleryThumb: View {
     }
 }
 
+private final class GalleryCache {
+    static let shared = GalleryCache()
+    var assets: [PHAsset] = []
+    func refresh() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+            let result = PHAsset.fetchAssets(with: options)
+            var found: [PHAsset] = []
+            found.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in found.append(asset) }
+            DispatchQueue.main.async { self.assets = found }
+        }
+    }
+}
+
 private struct DualGalleryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var assets: [PHAsset] = []
@@ -1532,16 +1549,7 @@ private struct DualGalleryView: View {
     @State private var positioned = false
 
     init() {
-        if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
-            || PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited {
-            let options = PHFetchOptions()
-            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
-            let result = PHAsset.fetchAssets(with: options)
-            var found: [PHAsset] = []
-            found.reserveCapacity(result.count)
-            result.enumerateObjects { asset, _, _ in found.append(asset) }
-            _assets = State(initialValue: found)
-        }
+        _assets = State(initialValue: GalleryCache.shared.assets)
     }
 
     private var displayed: [PHAsset] {
