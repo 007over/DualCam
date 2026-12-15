@@ -510,11 +510,6 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                     device.unlockForConfiguration()
                 } catch {}
             }
-            if !animated {
-                for connection in self.backConnections {
-                    connection.videoScaleAndCropFactor = min(factor, connection.videoMaxScaleAndCropFactor)
-                }
-            }
         }
     }
 
@@ -634,7 +629,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
 
         // Audio goes on the rear video only; one microphone input cannot be
         // fanned out to both movie outputs reliably across devices.
-        if !slowMotion, let mic = AVCaptureDevice.default(for: .audio),
+        if let mic = AVCaptureDevice.default(for: .audio),
            let micInput = try? AVCaptureDeviceInput(device: mic),
            session.canAddInput(micInput) {
             session.addInputWithNoConnections(micInput)
@@ -793,12 +788,25 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
         guard let compTrack = composition.addMutableTrack(
             withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
         else { return nil }
+        compTrack.preferredTransform =
+            (try? await track.load(.preferredTransform)) ?? .identity
         do {
             try compTrack.insertTimeRange(
                 CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
             compTrack.scaleTimeRange(
                 CMTimeRange(start: .zero, duration: duration),
                 toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 4))
+            if let audio = try? await asset.loadTracks(withMediaType: .audio).first,
+               let audioTrack = composition.addMutableTrack(
+                   withMediaType: .audio,
+                   preferredTrackID: kCMPersistentTrackID_Invalid) {
+                try audioTrack.insertTimeRange(
+                    CMTimeRange(start: .zero, duration: duration),
+                    of: audio, at: .zero)
+                audioTrack.scaleTimeRange(
+                    CMTimeRange(start: .zero, duration: duration),
+                    toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 4))
+            }
         } catch { return nil }
         let out = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("DualCam-slow-\(UUID().uuidString).mov")
@@ -1483,6 +1491,8 @@ struct CameraView: View {
                         isSlowMotion = true
                         pipEnabled = false
                         model.pipEnabled = false
+                        mainIsBack = true
+                        model.noteSwap(mainIsBack: true)
                         model.slowMotion = true
                         model.applyQuality(maxDimension: 1920, fps: 120)
                     } else if mode == L("Photo") {
