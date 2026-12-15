@@ -76,7 +76,17 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     private var swapEvents: [(offset: TimeInterval, mainIsBack: Bool)] = []
 
     func noteSwap(mainIsBack: Bool) {
+        let changed = self.mainIsBack != mainIsBack
         self.mainIsBack = mainIsBack
+        if changed, !pipEnabled, !isRecording, configured {
+            sessionQueue.async { [weak self] in
+                guard let self, !self.isRecording else { return }
+                if self.activeSession.isRunning { self.activeSession.stopRunning() }
+                self.teardown()
+                self.configured = self.configure()
+                if self.configured { self.activeSession.startRunning() }
+            }
+        }
         guard isRecording, let recordingStart else { return }
         swapEvents.append((Date().timeIntervalSince(recordingStart), mainIsBack))
     }
@@ -556,10 +566,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
 
     private func configure() -> Bool {
         backPreviewLayer.setSessionWithNoConnection(activeSession)
-        if !singleBackOnly {
-            frontPreviewLayer.setSessionWithNoConnection(session)
-        }
-        guard let backDevice = (useVirtualLens
+        frontPreviewLayer.setSessionWithNoConnection(activeSession)
+        guard let backDevice = (singleBackOnly && !mainIsBack
+                ? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+                : useVirtualLens
                 ? AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
                 : AVCaptureDevice.default(backLensType, for: .video, position: .back))
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
@@ -645,20 +655,20 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         }
         var wired = true
         backConnections = []
-        if let c = addConnection(port: backPort, to: backOutput, mirrored: false) {
+        if let c = addConnection(port: backPort, to: backOutput, mirrored: backDevice.position == .front) {
             backConnections.append(c)
         } else { wired = false }
         if !singleBackOnly {
             wired = addConnection(port: frontPort, to: frontOutput, mirrored: true) != nil && wired
         }
-        if let c = addPreviewConnection(port: backPort, to: backPreviewLayer, mirrored: false) {
+        if let c = addPreviewConnection(port: backPort, to: backPreviewLayer, mirrored: backDevice.position == .front) {
             backConnections.append(c)
         } else { wired = false }
         if !singleBackOnly {
             wired = addPreviewConnection(port: frontPort, to: frontPreviewLayer, mirrored: true) != nil && wired
         }
         if !slowMotion {
-            if let c = addConnection(port: backPort, to: backPhotoOutput, mirrored: false) {
+            if let c = addConnection(port: backPort, to: backPhotoOutput, mirrored: backDevice.position == .front) {
                 backConnections.append(c)
             } else { wired = false }
         }
