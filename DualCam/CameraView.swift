@@ -661,7 +661,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         if !singleBackOnly {
             wired = addConnection(port: frontPort, to: frontOutput, mirrored: true) != nil && wired
         }
-        if let c = addPreviewConnection(port: backPort, to: backPreviewLayer, mirrored: backDevice.position == .front) {
+        if let c = addPreviewConnection(port: backPort, to: (singleBackOnly && !mainIsBack) ? frontPreviewLayer : backPreviewLayer, mirrored: backDevice.position == .front) {
             backConnections.append(c)
         } else { wired = false }
         if !singleBackOnly {
