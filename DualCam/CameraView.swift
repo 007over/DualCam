@@ -59,6 +59,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     var targetFPS: Double = 30
     var backLensType: AVCaptureDevice.DeviceType = .builtInWideAngleCamera
     var slowMotion = false
+    var useVirtualLens: Bool { !pipEnabled && !slowMotion }
+    private var singleBackOnly: Bool { slowMotion || useVirtualLens }
     private var recordingSlowMotion = false
     private var configured = false
     private var finishingOutputs = 0
@@ -186,6 +188,20 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         targetFPS = fps
         sessionQueue.async { [weak self] in
             guard let self, !self.isRecording else { return }
+            if self.session.isRunning { self.session.stopRunning() }
+            self.teardown()
+            self.configured = self.configure()
+            if self.configured { self.session.startRunning() }
+            let ready = self.configured
+            self.onMain { self.isReady = ready }
+        }
+    }
+
+    func setPipEnabled(_ enabled: Bool) {
+        guard pipEnabled != enabled else { return }
+        pipEnabled = enabled
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isRecording, self.configured else { return }
             if self.session.isRunning { self.session.stopRunning() }
             self.teardown()
             self.configured = self.configure()
@@ -533,7 +549,9 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Session setup (session queue)
 
     private func configure() -> Bool {
-        guard let backDevice = AVCaptureDevice.default(backLensType, for: .video, position: .back)
+        guard let backDevice = (useVirtualLens
+                ? AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+                : AVCaptureDevice.default(backLensType, for: .video, position: .back))
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let frontDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         else {
@@ -573,32 +591,32 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         guard let backInput = try? AVCaptureDeviceInput(device: backDevice),
               let frontInput = try? AVCaptureDeviceInput(device: frontDevice),
               session.canAddInput(backInput),
-              slowMotion || session.canAddInput(frontInput),
+              singleBackOnly || session.canAddInput(frontInput),
               session.canAddOutput(backOutput),
-              slowMotion || session.canAddOutput(frontOutput),
-              session.canAddOutput(backPhotoOutput),
-              slowMotion || session.canAddOutput(frontPhotoOutput)
+              singleBackOnly || session.canAddOutput(frontOutput),
+              slowMotion || session.canAddOutput(backPhotoOutput),
+              singleBackOnly || session.canAddOutput(frontPhotoOutput)
         else {
             session.commitConfiguration()
             return false
         }
         session.addInputWithNoConnections(backInput)
-        if !slowMotion { session.addInputWithNoConnections(frontInput) }
+        if !singleBackOnly { session.addInputWithNoConnections(frontInput) }
         session.addOutputWithNoConnections(backOutput)
-        if !slowMotion { session.addOutputWithNoConnections(frontOutput) }
-        session.addOutputWithNoConnections(backPhotoOutput)
-        if !slowMotion { session.addOutputWithNoConnections(frontPhotoOutput) }
-        if backPhotoOutput.isLivePhotoCaptureSupported {
+        if !singleBackOnly { session.addOutputWithNoConnections(frontOutput) }
+        if !slowMotion { session.addOutputWithNoConnections(backPhotoOutput) }
+        if !singleBackOnly { session.addOutputWithNoConnections(frontPhotoOutput) }
+        if !slowMotion, backPhotoOutput.isLivePhotoCaptureSupported {
             backPhotoOutput.isLivePhotoCaptureEnabled = true
         }
-        if !slowMotion, frontPhotoOutput.isLivePhotoCaptureSupported {
+        if !singleBackOnly, frontPhotoOutput.isLivePhotoCaptureSupported {
             frontPhotoOutput.isLivePhotoCaptureEnabled = true
         }
 
         guard let backPort = backInput.ports(for: .video,
                                              sourceDeviceType: backDevice.deviceType,
                                              sourceDevicePosition: backDevice.position).first,
-              let frontPort = slowMotion ? backPort : frontInput.ports(
+              let frontPort = singleBackOnly ? backPort : frontInput.ports(
                                                for: .video,
                                                sourceDeviceType: frontDevice.deviceType,
                                                sourceDevicePosition: frontDevice.position).first
@@ -611,19 +629,21 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         if let c = addConnection(port: backPort, to: backOutput, mirrored: false) {
             backConnections.append(c)
         } else { wired = false }
-        if !slowMotion {
+        if !singleBackOnly {
             wired = addConnection(port: frontPort, to: frontOutput, mirrored: true) != nil && wired
         }
         if let c = addPreviewConnection(port: backPort, to: backPreviewLayer, mirrored: false) {
             backConnections.append(c)
         } else { wired = false }
-        if !slowMotion {
+        if !singleBackOnly {
             wired = addPreviewConnection(port: frontPort, to: frontPreviewLayer, mirrored: true) != nil && wired
         }
-        if let c = addConnection(port: backPort, to: backPhotoOutput, mirrored: false) {
-            backConnections.append(c)
-        } else { wired = false }
         if !slowMotion {
+            if let c = addConnection(port: backPort, to: backPhotoOutput, mirrored: false) {
+                backConnections.append(c)
+            } else { wired = false }
+        }
+        if !singleBackOnly {
             wired = addConnection(port: frontPort, to: frontPhotoOutput, mirrored: true) != nil && wired
         }
 
@@ -681,7 +701,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     /// 30 fps. Must be set before the device input joins the session.
     private func pickFormat(for device: AVCaptureDevice, maxDimension: Int32) {
         let candidates = device.formats.filter { format in
-            guard slowMotion || format.isMultiCamSupported else { return false }
+            guard singleBackOnly || format.isMultiCamSupported else { return false }
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width <= maxDimension, dims.height <= maxDimension else { return false }
             return format.videoSupportedFrameRateRanges.contains {
@@ -1406,7 +1426,7 @@ struct CameraView: View {
                     }
                     Button {
                         pipEnabled.toggle()
-                        model.pipEnabled = pipEnabled
+                        model.setPipEnabled(pipEnabled)
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: "rectangle.on.rectangle")
@@ -1456,10 +1476,12 @@ struct CameraView: View {
                 Button {
                     zoom = factor
                     zoomBase = factor
-                    if factor == 0.5 {
+                    if pipEnabled && factor == 0.5 {
                         model.setBackLens(.builtInUltraWideCamera)
                     } else {
-                        model.setBackLens(.builtInWideAngleCamera)
+                        if pipEnabled {
+                            model.setBackLens(.builtInWideAngleCamera)
+                        }
                         model.setZoom(factor, animated: true)
                     }
                 } label: {
@@ -2415,8 +2437,12 @@ private struct MediaViewerView: View {
                 }
                 .padding(.horizontal, 14)
             }
+            .onAppear {
+                proxy.scrollTo(index, anchor: .center)
+            }
             .onChange(of: index) { newIndex in
                 withAnimation { proxy.scrollTo(newIndex, anchor: .center) }
+                loadThumbnails()
             }
         }
         .frame(height: 48)
