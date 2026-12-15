@@ -969,6 +969,7 @@ struct CameraView: View {
     @State private var showGallery = false
     @State private var torchOn = false
     @State private var isPhotoMode = true
+    @State private var isSlowMotion = false
     @State private var pipEnabled = false
     @AppStorage("dualcam.is4K") private var is4K = false
     @AppStorage("dualcam.fps") private var fps = 30
@@ -1358,13 +1359,14 @@ struct CameraView: View {
 
     private var zoomPills: some View {
         HStack(spacing: 4) {
-            ForEach([CGFloat(1), 2, 5], id: \.self) { factor in
+            ForEach([CGFloat(0.5), 1, 2, 5], id: \.self) { factor in
                 Button {
                     zoom = factor
                     zoomBase = factor
                     model.setZoom(factor, animated: true)
                 } label: {
-                    Text(factor == 1 ? "1×" : String(format: "%.0f", factor))
+                    Text(factor == 0.5 ? ".5" : factor == 1 ? "1×"
+                         : String(format: "%.0f", factor))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(zoom == factor ? .yellow : .white)
                         .frame(width: 34, height: 34)
@@ -1381,10 +1383,19 @@ struct CameraView: View {
                 Button {
                     if mode == L("Video") {
                         isPhotoMode = false
-                        pipEnabled = true
-                        model.pipEnabled = true
+                        isSlowMotion = false
+                        model.applyQuality(
+                            maxDimension: is4K ? 3840 : 1920,
+                            fps: Double(fps))
+                    } else if mode == L("Slow Motion") {
+                        isPhotoMode = false
+                        isSlowMotion = true
+                        pipEnabled = false
+                        model.pipEnabled = false
+                        model.applyQuality(maxDimension: 1920, fps: 120)
                     } else if mode == L("Photo") {
                         isPhotoMode = true
+                        isSlowMotion = false
                         pipEnabled = false
                         model.pipEnabled = false
                     } else {
@@ -1396,7 +1407,9 @@ struct CameraView: View {
                 } label: {
                     Text(mode.uppercased())
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle((isPhotoMode ? mode == L("Photo") : mode == L("Video"))
+                        .foregroundStyle((isSlowMotion ? mode == L("Slow Motion")
+                                          : isPhotoMode ? mode == L("Photo")
+                                          : mode == L("Video"))
                                          ? .yellow : .white.opacity(0.75))
                 }
             }
