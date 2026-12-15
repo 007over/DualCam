@@ -1624,6 +1624,10 @@ private struct GalleryCollectionView: UIViewRepresentable {
     let onTap: (Int) -> Void
     var onDelete: (Int) -> Void = { _ in }
     var onFavorite: (Int) -> Void = { _ in }
+    var onShare: (Int) -> Void = { _ in }
+    var onCopy: (Int) -> Void = { _ in }
+    var onDuplicate: (Int) -> Void = { _ in }
+    var onHide: (Int) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -1700,17 +1704,55 @@ private struct GalleryCollectionView: UIViewRepresentable {
                             point: CGPoint) -> UIContextMenuConfiguration? {
             guard assets.indices.contains(indexPath.item) else { return nil }
             let asset = assets[indexPath.item]
-            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            let index = indexPath.item
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: {
+                let preview = UIViewController()
+                let imageView = UIImageView()
+                imageView.contentMode = .scaleAspectFill
+                imageView.clipsToBounds = true
+                imageView.frame = CGRect(x: 0, y: 0, width: 320, height: 420)
+                preview.view = imageView
+                preview.preferredContentSize = CGSize(width: 320, height: 420)
+                let options = PHImageRequestOptions()
+                options.deliveryMode = .highQualityFormat
+                options.isNetworkAccessAllowed = true
+                PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: CGSize(width: 800, height: 1050),
+                    contentMode: .aspectFill,
+                    options: options) { image, _ in
+                    DispatchQueue.main.async { imageView.image = image }
+                }
+                return preview
+            }) { _ in
                 UIMenu(children: [
+                    UIMenu(options: .displayInline, children: [
+                        UIAction(title: "拷贝",
+                                 image: UIImage(systemName: "doc.on.doc")) { _ in
+                            self.parent.onCopy(index)
+                        },
+                        UIAction(title: "复制",
+                                 image: UIImage(systemName: "plus.square.on.square")) { _ in
+                            self.parent.onDuplicate(index)
+                        },
+                        UIAction(title: "隐藏",
+                                 image: UIImage(systemName: "eye.slash")) { _ in
+                            self.parent.onHide(index)
+                        },
+                    ]),
+                    UIAction(title: "共享",
+                             image: UIImage(systemName: "square.and.arrow.up")) { _ in
+                        self.parent.onShare(index)
+                    },
                     UIAction(title: asset.isFavorite ? "取消收藏" : "收藏",
                              image: UIImage(systemName: asset.isFavorite
                                             ? "heart.slash" : "heart")) { _ in
-                        self.parent.onFavorite(indexPath.item)
+                        self.parent.onFavorite(index)
                     },
                     UIAction(title: "删除",
                              image: UIImage(systemName: "trash"),
                              attributes: .destructive) { _ in
-                        self.parent.onDelete(indexPath.item)
+                        self.parent.onDelete(index)
                     },
                 ])
             }
@@ -1780,7 +1822,11 @@ private struct DualGalleryView: View {
                     }
                 },
                 onDelete: { index in deleteAssets([displayed[index]]) },
-                onFavorite: { index in toggleFavorite(displayed[index]) })
+                onFavorite: { index in toggleFavorite(displayed[index]) },
+                onShare: { index in shareAssets([displayed[index]]) },
+                onCopy: { index in copyAsset(displayed[index]) },
+                onDuplicate: { index in duplicateAsset(displayed[index]) },
+                onHide: { index in hideAsset(displayed[index]) })
             .safeAreaInset(edge: .top) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L("Library"))
@@ -1913,7 +1959,48 @@ private struct DualGalleryView: View {
     }
 
     private func shareSelected() {
-        let targets = assets.filter { selected.contains($0.localIdentifier) }
+        shareAssets(assets.filter { selected.contains($0.localIdentifier) })
+    }
+
+    private func copyAsset(_ asset: PHAsset) {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImage(
+            for: asset, targetSize: PHImageManagerMaximumSize,
+            contentMode: .aspectFit, options: options) { image, info in
+            let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+            if let image, !degraded {
+                DispatchQueue.main.async { UIPasteboard.general.image = image }
+            }
+        }
+    }
+
+    private func duplicateAsset(_ asset: PHAsset) {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .highQualityFormat
+        options.isNetworkAccessAllowed = true
+        PHImageManager.default().requestImageDataAndOrientation(
+            for: asset, options: options) { data, _, _, _ in
+            guard let data else { return }
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetCreationRequest.forAsset()
+                    .addResource(with: .photo, data: data, options: nil)
+            } completionHandler: { success, _ in
+                if success { DispatchQueue.main.async { self.load() } }
+            }
+        }
+    }
+
+    private func hideAsset(_ asset: PHAsset) {
+        PHPhotoLibrary.shared().performChanges {
+            PHAssetChangeRequest(for: asset).isHidden = true
+        } completionHandler: { success, _ in
+            if success { DispatchQueue.main.async { self.load() } }
+        }
+    }
+
+    private func shareAssets(_ targets: [PHAsset]) {
         guard !targets.isEmpty else { return }
         var items: [Any] = []
         let group = DispatchGroup()
