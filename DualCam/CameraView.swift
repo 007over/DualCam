@@ -49,6 +49,9 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     private var fakeLiveMovieURL: URL?
     private var fakeLiveDone = false
     private var fakeLiveDelegate: FakeLiveDelegate?
+    private var dualFakeURLs: [Bool: URL] = [:]
+    private var dualFakeDone = 0
+    private var dualFakeDelegates: [FakeLiveDelegate] = []
     private var photoMainIsBack = true
     var flashOn = false
     var pipEnabled = false
@@ -196,7 +199,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     func capturePhoto(mainIsBack: Bool) {
         photoImages = [:]
         photoMainIsBack = mainIsBack
-        if UserDefaults.standard.bool(forKey: "dualcam.soundPhoto") {
+        if UserDefaults.standard.object(forKey: "dualcam.soundPhoto") as? Bool ?? true {
             AudioServicesPlaySystemSound(1108)
         }
         let outputs: [(AVCapturePhotoOutput, Bool)] = pipEnabled
@@ -222,11 +225,36 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                 }
                 fakeLiveDelegate = delegate
                 movieOutput.startRecording(to: url, recordingDelegate: delegate)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                     self?.performPhotoCapture(outputs: outputs)
                 }
                 return
             }
+        }
+        if pipEnabled, !isRecording, !backOutput.isRecording, !frontOutput.isRecording {
+            dualFakeURLs = [:]
+            dualFakeDone = 0
+            dualFakeDelegates = []
+            for (output, isBack) in [(backOutput, true), (frontOutput, false)] {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("duallive-\(UUID().uuidString).mov")
+                dualFakeURLs[isBack] = url
+                let delegate = FakeLiveDelegate { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        self.dualFakeDone += 1
+                        if self.dualFakeDone >= 2, !self.photoImages.isEmpty {
+                            self.saveCompositePhoto()
+                        }
+                    }
+                }
+                dualFakeDelegates.append(delegate)
+                output.startRecording(to: url, recordingDelegate: delegate)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.performPhotoCapture(outputs: outputs)
+            }
+            return
         }
         performPhotoCapture(outputs: outputs)
     }
@@ -251,7 +279,12 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                     if let image { self.photoImages[isBack] = image }
                     if let live { self.pendingLiveURL = live }
                     if self.photoImages.count == (self.pipEnabled ? 2 : 1) {
-                        if let movieURL = self.fakeLiveMovieURL, !self.fakeLiveDone {
+                        if self.pipEnabled, !self.dualFakeURLs.isEmpty, self.dualFakeDone < 2 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+                                if self.backOutput.isRecording { self.backOutput.stopRecording() }
+                                if self.frontOutput.isRecording { self.frontOutput.stopRecording() }
+                            }
+                        } else if let movieURL = self.fakeLiveMovieURL, !self.fakeLiveDone {
                             let movieOutput = self.photoMainIsBack ? self.backOutput : self.frontOutput
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
                                 if movieOutput.isRecording { movieOutput.stopRecording() }
@@ -366,7 +399,37 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             path.addClip()
             Self.drawAspectFill(pip, in: pipRect)
         }
-        guard let data = composite.jpegData(compressionQuality: 0.92) else { return }
+        guard let rawData = composite.jpegData(compressionQuality: 0.92) else { return }
+        if let backURL = dualFakeURLs[true], let frontURL = dualFakeURLs[false] {
+            dualFakeURLs = [:]
+            dualFakeDone = 0
+            dualFakeDelegates = []
+            let mainIsBack = photoMainIsBack
+            Task {
+                let movie = await Self.composePictureInPicture(
+                    backURL: backURL, frontURL: frontURL,
+                    mainIsBack: mainIsBack, swapEvents: [])
+                await MainActor.run {
+                    try? FileManager.default.removeItem(at: backURL)
+                    try? FileManager.default.removeItem(at: frontURL)
+                    guard let movie else {
+                        self.saveSinglePhoto(data: rawData, live: nil)
+                        return
+                    }
+                    let uuid = UUID().uuidString
+                    let data = Self.photoDataWithContentID(rawData, uuid: uuid) ?? rawData
+                    let exported = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("duallivepair-\(UUID().uuidString).mov")
+                    Self.exportMovieWithContentID(movie, to: exported, uuid: uuid) { ok in
+                        try? FileManager.default.removeItem(at: movie)
+                        self.saveSinglePhoto(data: data, live: ok ? exported : nil)
+                        self.savedMessage = true
+                    }
+                }
+            }
+            return
+        }
+        let data = rawData
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { [weak self] status in
             guard status == .authorized || status == .limited else { return }
             PHPhotoLibrary.shared().performChanges {
@@ -1403,7 +1466,7 @@ struct CameraView: View {
 /// In-app gallery of recorded videos, without leaving the tool.
 private struct SettingsView: View {
     @AppStorage("dualcam.soundRecord") private var soundRecord = true
-    @AppStorage("dualcam.soundPhoto") private var soundPhoto = false
+    @AppStorage("dualcam.soundPhoto") private var soundPhoto = true
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
