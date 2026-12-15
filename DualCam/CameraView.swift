@@ -1094,6 +1094,7 @@ struct CameraView: View {
     @State private var recordStart: Date?
     @State private var focusPoint: CGPoint?
     @State private var showModeToast = false
+    @State private var modeBlur = false
     @State private var mainIsBack = true
     @State private var showGallery = false
     @State private var torchOn = false
@@ -1141,6 +1142,13 @@ struct CameraView: View {
                         .strokeBorder(.yellow, lineWidth: 1.5)
                         .frame(width: 72, height: 72)
                         .position(focusPoint)
+                }
+                if modeBlur {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
                 }
                 if showGrid {
                     GridOverlay()
@@ -1526,6 +1534,14 @@ struct CameraView: View {
         HStack(spacing: 26) {
             ForEach([L("Slow Motion"), L("Video"), L("Photo"), L("Portrait")], id: \.self) { mode in
                 Button {
+                    if mode != L("Portrait") {
+                        withAnimation(.easeIn(duration: 0.12)) { modeBlur = true }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                            withAnimation(.easeOut(duration: 0.35)) {
+                                modeBlur = false
+                            }
+                        }
+                    }
                     if mode == L("Video") {
                         let wasSlow = isSlowMotion
                         isPhotoMode = false
