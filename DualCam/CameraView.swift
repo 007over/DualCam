@@ -1531,6 +1531,19 @@ private struct DualGalleryView: View {
     @State private var showFavoritesOnly = false
     @State private var positioned = false
 
+    init() {
+        if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized
+            || PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited {
+            let options = PHFetchOptions()
+            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+            let result = PHAsset.fetchAssets(with: options)
+            var found: [PHAsset] = []
+            found.reserveCapacity(result.count)
+            result.enumerateObjects { asset, _, _ in found.append(asset) }
+            _assets = State(initialValue: found)
+        }
+    }
+
     private var displayed: [PHAsset] {
         showFavoritesOnly ? assets.filter(\.isFavorite) : assets
     }
