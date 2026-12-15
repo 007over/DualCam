@@ -34,6 +34,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     @Published var mainIsBack = true
     @Published var isComposing = false
     @Published var thumbnail: UIImage?
+    @Published var debugInfo = ""
 
     let session = AVCaptureMultiCamSession()
     let backPreviewLayer = AVCaptureVideoPreviewLayer()
@@ -559,6 +560,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             return false
         }
         backDeviceRef = backDevice
+        let dbg = "\(backDevice.deviceType.rawValue) zoom \(backDevice.minAvailableVideoZoomFactor)-\(backDevice.maxAvailableVideoZoomFactor) switch \(backDevice.virtualDeviceSwitchOverVideoZoomFactors)"
+        onMain { self.debugInfo = dbg }
         // Try 1080p-class formats first, then step down until the pair fits
         // the multi-cam hardware budget. On a 16 Pro Max the largest
         // multi-cam formats for both cameras together exceed it, which
@@ -717,8 +720,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         do {
             try device.lockForConfiguration()
             device.activeFormat = best
-            device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
-            device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+            if !slowMotion {
+                device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+                device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: CMTimeScale(targetFPS))
+            }
             device.unlockForConfiguration()
         } catch {
             // Keep the device default format; the session may still work.
@@ -1101,7 +1106,7 @@ struct CameraView: View {
                     .contentShape(Rectangle())
                     .gesture(MagnificationGesture()
                         .onChanged { value in
-                            zoom = min(max(zoomBase * value, 1), 5)
+                            zoom = min(max(zoomBase * value, 0.5), 5)
                             model.setZoom(zoom)
                         }
                         .onEnded { _ in
@@ -1176,6 +1181,13 @@ struct CameraView: View {
                             .padding(.vertical, 8)
                             .background(.black.opacity(0.55), in: Capsule())
                             .padding(.bottom, 12)
+                    }
+                    if !model.debugInfo.isEmpty {
+                        Text(model.debugInfo)
+                            .font(.caption2)
+                            .foregroundStyle(.yellow)
+                            .padding(6)
+                            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
                     }
                     if let errorMessage = model.errorMessage {
                         Text(errorMessage)
@@ -1488,7 +1500,11 @@ struct CameraView: View {
                     Text(factor == 0.5 ? ".5" : factor == 1 ? "1×"
                          : String(format: "%.0f", factor))
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(zoom == factor ? .yellow : .white)
+                        .foregroundStyle(
+                            (factor == 0.5 ? zoom < 0.75
+                             : factor == 1 ? zoom >= 0.75 && zoom < 1.5
+                             : factor == 2 ? zoom >= 1.5 && zoom < 3.5
+                             : zoom >= 3.5) ? .yellow : .white)
                         .frame(width: 34, height: 34)
                         .background(.black.opacity(0.45), in: Circle())
                 }
