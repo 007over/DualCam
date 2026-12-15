@@ -57,6 +57,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     var pipEnabled = false
     var targetMaxDimension: Int32 = 1920
     var targetFPS: Double = 30
+    var backLensType: AVCaptureDevice.DeviceType = .builtInWideAngleCamera
     private var configured = false
     private var finishingOutputs = 0
     private var backDeviceRef: AVCaptureDevice?
@@ -180,6 +181,20 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     func applyQuality(maxDimension: Int32, fps: Double) {
         targetMaxDimension = maxDimension
         targetFPS = fps
+        sessionQueue.async { [weak self] in
+            guard let self, !self.isRecording else { return }
+            if self.session.isRunning { self.session.stopRunning() }
+            self.teardown()
+            self.configured = self.configure()
+            if self.configured { self.session.startRunning() }
+            let ready = self.configured
+            self.onMain { self.isReady = ready }
+        }
+    }
+
+    func setBackLens(_ type: AVCaptureDevice.DeviceType) {
+        guard backLensType != type else { return }
+        backLensType = type
         sessionQueue.async { [weak self] in
             guard let self, !self.isRecording else { return }
             if self.session.isRunning { self.session.stopRunning() }
@@ -520,8 +535,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Session setup (session queue)
 
     private func configure() -> Bool {
-        guard let backDevice = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
-                ?? AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+        guard let backDevice = AVCaptureDevice.default(backLensType, for: .video, position: .back)
                 ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
               let frontDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
         else {
@@ -1376,7 +1390,14 @@ struct CameraView: View {
                 Button {
                     zoom = factor
                     zoomBase = factor
-                    model.setZoom(factor, animated: true)
+                    if factor == 0.5 {
+                        model.setBackLens(.builtInUltraWideCamera)
+                    } else if factor == 5 {
+                        model.setBackLens(.builtInTelephotoCamera)
+                    } else {
+                        model.setBackLens(.builtInWideAngleCamera)
+                        model.setZoom(factor, animated: true)
+                    }
                 } label: {
                     Text(factor == 0.5 ? ".5" : factor == 1 ? "1×"
                          : String(format: "%.0f", factor))
