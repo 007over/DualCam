@@ -1669,17 +1669,9 @@ private struct DualGalleryView: View {
                     ShareSheet(items: shareItems)
                 }
             }
-            .opacity(positioned ? 1 : 0)
+            .defaultScrollAnchor(.bottom)
             .onAppear {
                 load()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    if let last = displayed.last {
-                        proxy.scrollTo(last.localIdentifier, anchor: .bottom)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                        positioned = true
-                    }
-                }
             }
             .fullScreenCover(item: Binding(
                 get: { viewingIndex.map { GalleryIndex(value: $0) } },
