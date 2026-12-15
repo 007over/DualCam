@@ -1527,17 +1527,20 @@ struct CameraView: View {
             ForEach([L("Slow Motion"), L("Video"), L("Photo"), L("Portrait")], id: \.self) { mode in
                 Button {
                     if mode == L("Video") {
+                        let wasSlow = isSlowMotion
                         isPhotoMode = false
                         isSlowMotion = false
                         model.slowMotion = false
-                        model.applyQuality(
-                            maxDimension: is4K ? 3840 : 1920,
-                            fps: Double(fps))
+                        if wasSlow {
+                            model.applyQuality(
+                                maxDimension: is4K ? 3840 : 1920,
+                                fps: Double(fps))
+                        }
                     } else if mode == L("Slow Motion") {
                         isPhotoMode = false
                         isSlowMotion = true
                         pipEnabled = false
-                        model.pipEnabled = false
+                        model.setPipEnabled(false)
                         mainIsBack = true
                         model.noteSwap(mainIsBack: true)
                         model.slowMotion = true
@@ -1548,7 +1551,7 @@ struct CameraView: View {
                         isSlowMotion = false
                         model.slowMotion = false
                         pipEnabled = false
-                        model.pipEnabled = false
+                        model.setPipEnabled(false)
                         if wasSlow {
                             model.applyQuality(
                                 maxDimension: is4K ? 3840 : 1920,
