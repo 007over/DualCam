@@ -517,7 +517,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             if let device = self.backDeviceRef {
                 do {
                     try device.lockForConfiguration()
-                    let clamped = min(max(factor, device.minAvailableVideoZoomFactor),
+                    let deviceFactor = self.useVirtualLens ? factor * 2 : factor
+                    let clamped = min(max(deviceFactor, device.minAvailableVideoZoomFactor),
                                       device.maxAvailableVideoZoomFactor)
                     if animated {
                         device.ramp(toVideoZoomFactor: clamped, withRate: 3.0)
@@ -571,6 +572,11 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             pickFormat(for: backDevice, maxDimension: maxDimension)
             pickFormat(for: frontDevice, maxDimension: maxDimension)
             if attemptConfigure(backDevice: backDevice, frontDevice: frontDevice) {
+                if useVirtualLens,
+                   (try? backDevice.lockForConfiguration()) != nil {
+                    backDevice.videoZoomFactor = 2
+                    backDevice.unlockForConfiguration()
+                }
                 return true
             }
             lastCost = session.hardwareCost
@@ -803,7 +809,7 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
         }
     }
 
-    /// 120 fps capture stretched to quarter speed (plays as 30 fps).
+    /// 240 fps capture stretched to eighth speed (plays as 30 fps).
     private static func exportSlowed(_ url: URL) async -> URL? {
         let asset = AVURLAsset(url: url)
         guard let track = try? await asset.loadTracks(withMediaType: .video).first,
@@ -820,7 +826,7 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
                 CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
             compTrack.scaleTimeRange(
                 CMTimeRange(start: .zero, duration: duration),
-                toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 4))
+                toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 8))
             if let audio = try? await asset.loadTracks(withMediaType: .audio).first,
                let audioTrack = composition.addMutableTrack(
                    withMediaType: .audio,
@@ -830,7 +836,7 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
                     of: audio, at: .zero)
                 audioTrack.scaleTimeRange(
                     CMTimeRange(start: .zero, duration: duration),
-                    toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 4))
+                    toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 8))
             }
         } catch { return nil }
         let out = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -1182,13 +1188,6 @@ struct CameraView: View {
                             .background(.black.opacity(0.55), in: Capsule())
                             .padding(.bottom, 12)
                     }
-                    if !model.debugInfo.isEmpty {
-                        Text(model.debugInfo)
-                            .font(.caption2)
-                            .foregroundStyle(.yellow)
-                            .padding(6)
-                            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-                    }
                     if let errorMessage = model.errorMessage {
                         Text(errorMessage)
                             .font(.caption)
@@ -1532,7 +1531,7 @@ struct CameraView: View {
                         mainIsBack = true
                         model.noteSwap(mainIsBack: true)
                         model.slowMotion = true
-                        model.applyQuality(maxDimension: 1920, fps: 120)
+                        model.applyQuality(maxDimension: 1920, fps: 240)
                     } else if mode == L("Photo") {
                         let wasSlow = isSlowMotion
                         isPhotoMode = true
