@@ -1535,6 +1535,184 @@ private final class GalleryCache {
     }
 }
 
+
+private final class GalleryCell: UICollectionViewCell {
+    static let reuseID = "GalleryCell"
+    private let imageView = UIImageView()
+    private let durationLabel = UILabel()
+    private let checkView = UIImageView()
+    private var representedID: String?
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        imageView.contentMode = .scaleAspectFill
+        imageView.clipsToBounds = true
+        imageView.backgroundColor = UIColor(white: 0.92, alpha: 1)
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(imageView)
+        NSLayoutConstraint.activate([
+            imageView.topAnchor.constraint(equalTo: contentView.topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            imageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+        ])
+        durationLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        durationLabel.textColor = .white
+        durationLabel.backgroundColor = UIColor.black.withAlphaComponent(0.45)
+        durationLabel.layer.cornerRadius = 8
+        durationLabel.clipsToBounds = true
+        durationLabel.textAlignment = .center
+        durationLabel.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(durationLabel)
+        NSLayoutConstraint.activate([
+            durationLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -5),
+            durationLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
+            durationLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            durationLabel.heightAnchor.constraint(equalToConstant: 17),
+        ])
+        checkView.translatesAutoresizingMaskIntoConstraints = false
+        checkView.tintColor = .systemYellow
+        contentView.addSubview(checkView)
+        NSLayoutConstraint.activate([
+            checkView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -5),
+            checkView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -5),
+            checkView.widthAnchor.constraint(equalToConstant: 24),
+            checkView.heightAnchor.constraint(equalToConstant: 24),
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        representedID = nil
+        imageView.image = nil
+    }
+    func configure(asset: PHAsset, selecting: Bool, isSelected: Bool) {
+        representedID = asset.localIdentifier
+        durationLabel.isHidden = asset.mediaType != .video
+        if asset.mediaType == .video {
+            let total = Int(asset.duration)
+            durationLabel.text = String(format: "%d:%02d", total / 60, total % 60)
+        }
+        checkView.isHidden = !selecting
+        if selecting {
+            checkView.image = UIImage(systemName: isSelected
+                ? "checkmark.circle.fill" : "circle")
+            checkView.tintColor = isSelected ? .systemYellow : .white
+        }
+        contentView.alpha = 1
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = true
+        thumbCacheManager.requestImage(
+            for: asset,
+            targetSize: CGSize(width: 240, height: 240),
+            contentMode: .aspectFill,
+            options: options) { [weak self] image, _ in
+            guard let self, self.representedID == asset.localIdentifier,
+                  let image else { return }
+            DispatchQueue.main.async { self.imageView.image = image }
+        }
+    }
+}
+
+private struct GalleryCollectionView: UIViewRepresentable {
+    let assets: [PHAsset]
+    let columns: Int
+    let selecting: Bool
+    let selected: Set<String>
+    let onTap: (Int) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UICollectionView {
+        let layout = UICollectionViewFlowLayout()
+        layout.minimumInteritemSpacing = 2
+        layout.minimumLineSpacing = 2
+        let view = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        view.backgroundColor = .white
+        view.dataSource = context.coordinator
+        view.delegate = context.coordinator
+        view.prefetchDataSource = context.coordinator
+        view.register(GalleryCell.self, forCellWithReuseIdentifier: GalleryCell.reuseID)
+        context.coordinator.collectionView = view
+        return view
+    }
+
+    func updateUIView(_ view: UICollectionView, context: Context) {
+        let coordinator = context.coordinator
+        let assetsChanged = coordinator.assets.count != assets.count
+            || coordinator.assets.last?.localIdentifier != assets.last?.localIdentifier
+            || coordinator.assets.first?.localIdentifier != assets.first?.localIdentifier
+        coordinator.parent = self
+        coordinator.assets = assets
+        if let layout = view.collectionViewLayout as? UICollectionViewFlowLayout {
+            let width = view.bounds.width > 0 ? view.bounds.width : UIScreen.main.bounds.width
+            let side = (width - CGFloat(columns - 1) * 2) / CGFloat(columns)
+            if abs(layout.itemSize.width - side) > 0.5 {
+                layout.itemSize = CGSize(width: side, height: side)
+                layout.invalidateLayout()
+            }
+        }
+        if assetsChanged {
+            view.reloadData()
+            if assets.count > columns * 8 {
+                DispatchQueue.main.async {
+                    view.scrollToItem(at: IndexPath(item: assets.count - 1, section: 0),
+                                      at: .bottom, animated: false)
+                }
+            }
+        } else {
+            view.reloadData()
+        }
+    }
+
+    final class Coordinator: NSObject, UICollectionViewDataSource,
+                             UICollectionViewDelegate, UICollectionViewDataSourcePrefetching {
+        var parent: GalleryCollectionView
+        var assets: [PHAsset] = []
+        weak var collectionView: UICollectionView?
+        init(_ parent: GalleryCollectionView) { self.parent = parent }
+        func collectionView(_ view: UICollectionView,
+                            numberOfItemsInSection section: Int) -> Int {
+            assets.count
+        }
+        func collectionView(_ view: UICollectionView,
+                            cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+            let cell = view.dequeueReusableCell(
+                withReuseIdentifier: GalleryCell.reuseID, for: indexPath) as! GalleryCell
+            let asset = assets[indexPath.item]
+            cell.configure(asset: asset,
+                           selecting: parent.selecting,
+                           isSelected: parent.selected.contains(asset.localIdentifier))
+            return cell
+        }
+        func collectionView(_ view: UICollectionView,
+                            didSelectItemAt indexPath: IndexPath) {
+            parent.onTap(indexPath.item)
+        }
+        func collectionView(_ view: UICollectionView,
+                            prefetchItemsAt indexPaths: [IndexPath]) {
+            let toCache = indexPaths.compactMap {
+                assets.indices.contains($0.item) ? assets[$0.item] : nil
+            }
+            thumbCacheManager.startCachingImages(
+                for: toCache,
+                targetSize: CGSize(width: 240, height: 240),
+                contentMode: .aspectFill, options: nil)
+        }
+        func collectionView(_ view: UICollectionView,
+                            cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
+            let toStop = indexPaths.compactMap {
+                assets.indices.contains($0.item) ? assets[$0.item] : nil
+            }
+            thumbCacheManager.stopCachingImages(
+                for: toStop,
+                targetSize: CGSize(width: 240, height: 240),
+                contentMode: .aspectFill, options: nil)
+        }
+    }
+}
+
 private struct DualGalleryView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var assets: [PHAsset] = []
@@ -1554,68 +1732,28 @@ private struct DualGalleryView: View {
     }
 
     private var displayed: [PHAsset] {
-        let all = showFavoritesOnly ? assets.filter(\.isFavorite) : assets
-        return Array(all.suffix(windowCount))
-    }
-    private var hasMore: Bool {
-        (showFavoritesOnly ? assets.filter(\.isFavorite).count : assets.count) > windowCount
+        showFavoritesOnly ? assets.filter(\.isFavorite) : assets
     }
 
     var body: some View {
         NavigationStack {
-          ScrollViewReader { proxy in
-            ScrollView {
-                if hasMore {
-                    Color.clear.frame(height: 1)
-                        .onAppear { windowCount += 600 }
-                }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2),
-                                         count: min(max(columns, 2), 6)),
-                          spacing: 2) {
-                    ForEach(Array(displayed.enumerated()), id: \.element.localIdentifier) { index, asset in
-                        Button {
-                            if selecting {
-                                if selected.contains(asset.localIdentifier) {
-                                    selected.remove(asset.localIdentifier)
-                                } else {
-                                    selected.insert(asset.localIdentifier)
-                                }
-                            } else {
-                                viewingIndex = index
-                            }
-                        } label: {
-                            ZStack(alignment: .bottomTrailing) {
-                                GalleryThumb(asset: asset)
-                                if asset.mediaType == .video {
-                                    Text(durationText(asset.duration))
-                                        .font(.caption2.monospacedDigit().weight(.semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(.black.opacity(0.45), in: Capsule())
-                                        .padding(5)
-                                }
-                            }
-                            .aspectRatio(1, contentMode: .fill)
-                            .clipped()
-                            .overlay(alignment: .bottomTrailing) {
-                                if selecting {
-                                    Image(systemName: selected.contains(asset.localIdentifier)
-                                          ? "checkmark.circle.fill" : "circle")
-                                        .font(.title3)
-                                        .foregroundStyle(selected.contains(asset.localIdentifier)
-                                                         ? .yellow : .white.opacity(0.85))
-                                        .shadow(radius: 2)
-                                        .padding(5)
-                                }
-                            }
-                            .opacity(selecting && !selected.isEmpty
-                                     && !selected.contains(asset.localIdentifier) ? 0.65 : 1)
+            GalleryCollectionView(
+                assets: displayed,
+                columns: min(max(columns, 2), 6),
+                selecting: selecting,
+                selected: selected,
+                onTap: { index in
+                    let asset = displayed[index]
+                    if selecting {
+                        if selected.contains(asset.localIdentifier) {
+                            selected.remove(asset.localIdentifier)
+                        } else {
+                            selected.insert(asset.localIdentifier)
                         }
-                        .id(asset.localIdentifier)
+                    } else {
+                        viewingIndex = index
                     }
-                }
-            }
+                })
             .safeAreaInset(edge: .top) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(L("Library"))
@@ -1699,7 +1837,6 @@ private struct DualGalleryView: View {
                     ShareSheet(items: shareItems)
                 }
             }
-            .defaultScrollAnchor(.bottom)
             .onAppear {
                 load()
             }
@@ -1708,7 +1845,6 @@ private struct DualGalleryView: View {
                 set: { viewingIndex = $0?.value })) { item in
                 MediaViewerView(assets: displayed, startIndex: item.value)
             }
-          }
         }
     }
 
