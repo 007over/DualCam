@@ -58,6 +58,8 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     var targetMaxDimension: Int32 = 1920
     var targetFPS: Double = 30
     var backLensType: AVCaptureDevice.DeviceType = .builtInWideAngleCamera
+    var slowMotion = false
+    private var recordingSlowMotion = false
     private var configured = false
     private var finishingOutputs = 0
     private var backDeviceRef: AVCaptureDevice?
@@ -158,6 +160,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         finishingOutputs = pipEnabled ? 2 : 1
         finishedURLs = [:]
         recordingMainIsBack = mainIsBack
+        recordingSlowMotion = slowMotion
         recordingStart = Date()
         if UserDefaults.standard.object(forKey: "dualcam.soundRecord") as? Bool ?? true {
             AudioServicesPlaySystemSound(1117)
@@ -574,30 +577,34 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
 
         guard let backInput = try? AVCaptureDeviceInput(device: backDevice),
               let frontInput = try? AVCaptureDeviceInput(device: frontDevice),
-              session.canAddInput(backInput), session.canAddInput(frontInput),
-              session.canAddOutput(backOutput), session.canAddOutput(frontOutput),
-              session.canAddOutput(backPhotoOutput), session.canAddOutput(frontPhotoOutput)
+              session.canAddInput(backInput),
+              slowMotion || session.canAddInput(frontInput),
+              session.canAddOutput(backOutput),
+              slowMotion || session.canAddOutput(frontOutput),
+              session.canAddOutput(backPhotoOutput),
+              slowMotion || session.canAddOutput(frontPhotoOutput)
         else {
             session.commitConfiguration()
             return false
         }
         session.addInputWithNoConnections(backInput)
-        session.addInputWithNoConnections(frontInput)
+        if !slowMotion { session.addInputWithNoConnections(frontInput) }
         session.addOutputWithNoConnections(backOutput)
-        session.addOutputWithNoConnections(frontOutput)
+        if !slowMotion { session.addOutputWithNoConnections(frontOutput) }
         session.addOutputWithNoConnections(backPhotoOutput)
-        session.addOutputWithNoConnections(frontPhotoOutput)
+        if !slowMotion { session.addOutputWithNoConnections(frontPhotoOutput) }
         if backPhotoOutput.isLivePhotoCaptureSupported {
             backPhotoOutput.isLivePhotoCaptureEnabled = true
         }
-        if frontPhotoOutput.isLivePhotoCaptureSupported {
+        if !slowMotion, frontPhotoOutput.isLivePhotoCaptureSupported {
             frontPhotoOutput.isLivePhotoCaptureEnabled = true
         }
 
         guard let backPort = backInput.ports(for: .video,
                                              sourceDeviceType: backDevice.deviceType,
                                              sourceDevicePosition: backDevice.position).first,
-              let frontPort = frontInput.ports(for: .video,
+              let frontPort = slowMotion ? backPort : frontInput.ports(
+                                               for: .video,
                                                sourceDeviceType: frontDevice.deviceType,
                                                sourceDevicePosition: frontDevice.position).first
         else {
@@ -609,19 +616,25 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         if let c = addConnection(port: backPort, to: backOutput, mirrored: false) {
             backConnections.append(c)
         } else { wired = false }
-        wired = addConnection(port: frontPort, to: frontOutput, mirrored: true) != nil && wired
+        if !slowMotion {
+            wired = addConnection(port: frontPort, to: frontOutput, mirrored: true) != nil && wired
+        }
         if let c = addPreviewConnection(port: backPort, to: backPreviewLayer, mirrored: false) {
             backConnections.append(c)
         } else { wired = false }
-        wired = addPreviewConnection(port: frontPort, to: frontPreviewLayer, mirrored: true) != nil && wired
+        if !slowMotion {
+            wired = addPreviewConnection(port: frontPort, to: frontPreviewLayer, mirrored: true) != nil && wired
+        }
         if let c = addConnection(port: backPort, to: backPhotoOutput, mirrored: false) {
             backConnections.append(c)
         } else { wired = false }
-        wired = addConnection(port: frontPort, to: frontPhotoOutput, mirrored: true) != nil && wired
+        if !slowMotion {
+            wired = addConnection(port: frontPort, to: frontPhotoOutput, mirrored: true) != nil && wired
+        }
 
         // Audio goes on the rear video only; one microphone input cannot be
         // fanned out to both movie outputs reliably across devices.
-        if let mic = AVCaptureDevice.default(for: .audio),
+        if !slowMotion, let mic = AVCaptureDevice.default(for: .audio),
            let micInput = try? AVCaptureDeviceInput(device: mic),
            session.canAddInput(micInput) {
             session.addInputWithNoConnections(micInput)
@@ -673,7 +686,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     /// 30 fps. Must be set before the device input joins the session.
     private func pickFormat(for device: AVCaptureDevice, maxDimension: Int32) {
         let candidates = device.formats.filter { format in
-            guard format.isMultiCamSupported else { return false }
+            guard slowMotion || format.isMultiCamSupported else { return false }
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width <= maxDimension, dims.height <= maxDimension else { return false }
             return format.videoSupportedFrameRateRanges.contains {
@@ -727,8 +740,24 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
     /// then save it plus both originals to Photos.
     private func finishRecording() {
         guard let backURL = finishedURLs[true], let frontURL = finishedURLs[false] else {
-            for url in finishedURLs.values { saveToPhotos(url) }
+            let urls = Array(finishedURLs.values)
             finishedURLs = [:]
+            if recordingSlowMotion, let url = urls.first {
+                isComposing = true
+                Task {
+                    let slowed = await Self.exportSlowed(url)
+                    await MainActor.run {
+                        self.isComposing = false
+                        self.resumePreview()
+                        self.saveToPhotos(slowed ?? url)
+                        if slowed != nil {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                    }
+                }
+            } else {
+                for url in urls { saveToPhotos(url) }
+            }
             return
         }
         finishedURLs = [:]
@@ -752,6 +781,35 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
                 }
             }
         }
+    }
+
+    /// 120 fps capture stretched to quarter speed (plays as 30 fps).
+    private static func exportSlowed(_ url: URL) async -> URL? {
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let duration = try? await asset.load(.duration)
+        else { return nil }
+        let composition = AVMutableComposition()
+        guard let compTrack = composition.addMutableTrack(
+            withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { return nil }
+        do {
+            try compTrack.insertTimeRange(
+                CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
+            compTrack.scaleTimeRange(
+                CMTimeRange(start: .zero, duration: duration),
+                toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 4))
+        } catch { return nil }
+        let out = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("DualCam-slow-\(UUID().uuidString).mov")
+        guard let export = AVAssetExportSession(
+            asset: composition, presetName: AVAssetExportPresetHighestQuality)
+        else { return nil }
+        export.outputURL = out
+        export.outputFileType = .mov
+        export.shouldOptimizeForNetworkUse = true
+        await export.export()
+        return export.status == .completed ? out : nil
     }
 
     private static func composePictureInPicture(backURL: URL, frontURL: URL,
@@ -1392,8 +1450,6 @@ struct CameraView: View {
                     zoomBase = factor
                     if factor == 0.5 {
                         model.setBackLens(.builtInUltraWideCamera)
-                    } else if factor == 5 {
-                        model.setBackLens(.builtInTelephotoCamera)
                     } else {
                         model.setBackLens(.builtInWideAngleCamera)
                         model.setZoom(factor, animated: true)
@@ -1418,6 +1474,7 @@ struct CameraView: View {
                     if mode == L("Video") {
                         isPhotoMode = false
                         isSlowMotion = false
+                        model.slowMotion = false
                         model.applyQuality(
                             maxDimension: is4K ? 3840 : 1920,
                             fps: Double(fps))
@@ -1426,12 +1483,20 @@ struct CameraView: View {
                         isSlowMotion = true
                         pipEnabled = false
                         model.pipEnabled = false
+                        model.slowMotion = true
                         model.applyQuality(maxDimension: 1920, fps: 120)
                     } else if mode == L("Photo") {
+                        let wasSlow = isSlowMotion
                         isPhotoMode = true
                         isSlowMotion = false
+                        model.slowMotion = false
                         pipEnabled = false
                         model.pipEnabled = false
+                        if wasSlow {
+                            model.applyQuality(
+                                maxDimension: is4K ? 3840 : 1920,
+                                fps: Double(fps))
+                        }
                     } else {
                         showModeToast = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
