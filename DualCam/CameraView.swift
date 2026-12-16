@@ -574,8 +574,17 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     // MARK: - Session setup (session queue)
 
     private func configure() -> Bool {
-        backPreviewLayer.setSessionWithNoConnection(activeSession)
-        frontPreviewLayer.setSessionWithNoConnection(activeSession)
+        // Only bind layers that will receive a connection this configure;
+        // binding the idle layer to the same session makes the preview
+        // connection fail to add.
+        if singleBackOnly && !mainIsBack {
+            frontPreviewLayer.setSessionWithNoConnection(activeSession)
+        } else {
+            backPreviewLayer.setSessionWithNoConnection(activeSession)
+            if !singleBackOnly {
+                frontPreviewLayer.setSessionWithNoConnection(session)
+            }
+        }
         guard let backDevice = (singleBackOnly && !mainIsBack
                 ? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
                 : useVirtualLens
