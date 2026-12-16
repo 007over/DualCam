@@ -64,6 +64,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     var targetFPS: Double = 30
     var backLensType: AVCaptureDevice.DeviceType = .builtInWideAngleCamera
     var slowMotion = false
+    var currentZoom: CGFloat = 1
     var useVirtualLens: Bool { !pipEnabled && !slowMotion }
     private var singleBackOnly: Bool { slowMotion || useVirtualLens }
     private var recordingSlowMotion = false
@@ -190,10 +191,10 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             if self.pipEnabled {
                 self.backOutput.startRecording(to: backURL, recordingDelegate: self)
                 self.frontOutput.startRecording(to: frontURL, recordingDelegate: self)
-            } else if self.mainIsBack {
-                self.backOutput.startRecording(to: backURL, recordingDelegate: self)
             } else {
-                self.frontOutput.startRecording(to: frontURL, recordingDelegate: self)
+                // Single mode wires only backOutput, to the front device
+                // too when the front camera is main.
+                self.backOutput.startRecording(to: backURL, recordingDelegate: self)
             }
         }
     }
@@ -257,12 +258,15 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
         if UserDefaults.standard.object(forKey: "dualcam.soundPhoto") as? Bool ?? true {
             AudioServicesPlaySystemSound(1108)
         }
+        // Single mode wires only backPhotoOutput/backOutput, to the front
+        // device too when the front camera is main; frontPhotoOutput and
+        // frontOutput are not in the session then.
         let outputs: [(AVCapturePhotoOutput, Bool)] = pipEnabled
             ? [(backPhotoOutput, true), (frontPhotoOutput, false)]
-            : [(mainIsBack ? backPhotoOutput : frontPhotoOutput, mainIsBack)]
-        let mainOutput = mainIsBack ? backPhotoOutput : frontPhotoOutput
+            : [(backPhotoOutput, mainIsBack)]
+        let mainOutput = backPhotoOutput
         if !pipEnabled, !mainOutput.isLivePhotoCaptureSupported, !isRecording {
-            let movieOutput = mainIsBack ? backOutput : frontOutput
+            let movieOutput = backOutput
             if !movieOutput.isRecording {
                 let url = FileManager.default.temporaryDirectory
                     .appendingPathComponent("fakelive-\(UUID().uuidString).mov")
@@ -340,7 +344,7 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
                                 if self.frontOutput.isRecording { self.frontOutput.stopRecording() }
                             }
                         } else if let movieURL = self.fakeLiveMovieURL, !self.fakeLiveDone {
-                            let movieOutput = self.photoMainIsBack ? self.backOutput : self.frontOutput
+                            let movieOutput = self.backOutput
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
                                 if movieOutput.isRecording { movieOutput.stopRecording() }
                             }
@@ -526,12 +530,17 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func setZoom(_ factor: CGFloat, animated: Bool = false) {
+        currentZoom = factor
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if let device = self.backDeviceRef {
                 do {
                     try device.lockForConfiguration()
-                    let deviceFactor = self.useVirtualLens ? factor * 2 : factor
+                    // The x2 mapping is the rear triple camera's device
+                    // scale (1=.5x, 2=1x, 10=5x); the front camera and
+                    // physical lenses take the display factor as-is.
+                    let deviceFactor = (self.useVirtualLens && self.mainIsBack)
+                        ? factor * 2 : factor
                     let clamped = min(max(deviceFactor, device.minAvailableVideoZoomFactor),
                                       device.maxAvailableVideoZoomFactor)
                     if animated {
@@ -590,9 +599,12 @@ final class DualCameraModel: NSObject, ObservableObject, @unchecked Sendable {
             pickFormat(for: backDevice, maxDimension: maxDimension)
             pickFormat(for: frontDevice, maxDimension: maxDimension)
             if attemptConfigure(backDevice: backDevice, frontDevice: frontDevice) {
-                if useVirtualLens,
-                   (try? backDevice.lockForConfiguration()) != nil {
-                    backDevice.videoZoomFactor = 2
+                if (try? backDevice.lockForConfiguration()) != nil {
+                    let deviceFactor = (useVirtualLens && mainIsBack)
+                        ? currentZoom * 2 : currentZoom
+                    backDevice.videoZoomFactor = min(
+                        max(deviceFactor, backDevice.minAvailableVideoZoomFactor),
+                        backDevice.maxAvailableVideoZoomFactor)
                     backDevice.unlockForConfiguration()
                 }
                 return true
@@ -829,12 +841,16 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
         }
     }
 
-    /// 240 fps capture stretched to eighth speed (plays as 30 fps).
+    /// High-fps capture stretched to play as 30 fps. The factor follows
+    /// the recorded track's actual frame rate (240 -> 8x, 120 -> 4x),
+    /// since the capture frame duration is not locked.
     private static func exportSlowed(_ url: URL) async -> URL? {
         let asset = AVURLAsset(url: url)
         guard let track = try? await asset.loadTracks(withMediaType: .video).first,
               let duration = try? await asset.load(.duration)
         else { return nil }
+        let recordedFPS = Double((try? await track.load(.nominalFrameRate)) ?? 240)
+        let stretch = max(1.0, recordedFPS / 30.0)
         let composition = AVMutableComposition()
         guard let compTrack = composition.addMutableTrack(
             withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
@@ -846,7 +862,7 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
                 CMTimeRange(start: .zero, duration: duration), of: track, at: .zero)
             compTrack.scaleTimeRange(
                 CMTimeRange(start: .zero, duration: duration),
-                toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 8))
+                toDuration: CMTimeMultiplyByFloat64(duration, multiplier: stretch))
             if let audio = try? await asset.loadTracks(withMediaType: .audio).first,
                let audioTrack = composition.addMutableTrack(
                    withMediaType: .audio,
@@ -856,7 +872,7 @@ extension DualCameraModel: AVCaptureFileOutputRecordingDelegate {
                     of: audio, at: .zero)
                 audioTrack.scaleTimeRange(
                     CMTimeRange(start: .zero, duration: duration),
-                    toDuration: CMTimeMultiplyByFloat64(duration, multiplier: 8))
+                    toDuration: CMTimeMultiplyByFloat64(duration, multiplier: stretch))
             }
         } catch { return nil }
         let out = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -1133,7 +1149,10 @@ struct CameraView: View {
                     .contentShape(Rectangle())
                     .gesture(MagnificationGesture()
                         .onChanged { value in
-                            zoom = min(max(zoomBase * value, 0.5), 5)
+                            // Front camera has no .5x; don't let the UI
+                            // claim a zoom the device clamps away.
+                            zoom = min(max(zoomBase * value,
+                                           (mainIsBack || pipEnabled) ? 0.5 : 1), 5)
                             model.setZoom(zoom)
                         }
                         .onEnded { _ in
@@ -1465,6 +1484,9 @@ struct CameraView: View {
                     }
                     Button {
                         pipEnabled.toggle()
+                        if !pipEnabled, !mainIsBack, zoom < 1 {
+                            zoom = 1; zoomBase = 1; model.currentZoom = 1
+                        }
                         model.setPipEnabled(pipEnabled)
                     } label: {
                         VStack(spacing: 3) {
@@ -1511,7 +1533,8 @@ struct CameraView: View {
 
     private var zoomPills: some View {
         HStack(spacing: 4) {
-            ForEach([CGFloat(0.5), 1, 2, 5], id: \.self) { factor in
+            ForEach((!mainIsBack && !pipEnabled) ? [CGFloat(1)] : [CGFloat(0.5), 1, 2, 5],
+                    id: \.self) { factor in
                 Button {
                     zoom = factor
                     zoomBase = factor
@@ -1540,17 +1563,21 @@ struct CameraView: View {
         .padding(.bottom, 14)
     }
 
+    private func flashModeBlur() {
+        withAnimation(.easeIn(duration: 0.12)) { modeBlur = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            withAnimation(.easeOut(duration: 0.35)) {
+                modeBlur = false
+            }
+        }
+    }
+
     private var modeStrip: some View {
         HStack(spacing: 26) {
             ForEach([L("Slow Motion"), L("Video"), L("Photo"), L("Portrait")], id: \.self) { mode in
                 Button {
                     if mode != L("Portrait") {
-                        withAnimation(.easeIn(duration: 0.12)) { modeBlur = true }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                            withAnimation(.easeOut(duration: 0.35)) {
-                                modeBlur = false
-                            }
-                        }
+                        flashModeBlur()
                     }
                     if mode == L("Video") {
                         let wasSlow = isSlowMotion
@@ -1567,6 +1594,7 @@ struct CameraView: View {
                         isSlowMotion = true
                         pipEnabled = false
                         model.setPipEnabled(false)
+                        if zoom < 1 { zoom = 1; zoomBase = 1; model.currentZoom = 1 }
                         mainIsBack = true
                         model.noteSwap(mainIsBack: true)
                         model.slowMotion = true
@@ -1577,6 +1605,9 @@ struct CameraView: View {
                         isSlowMotion = false
                         model.slowMotion = false
                         pipEnabled = false
+                        if !mainIsBack, zoom < 1 {
+                            zoom = 1; zoomBase = 1; model.currentZoom = 1
+                        }
                         model.setPipEnabled(false)
                         if wasSlow {
                             model.applyQuality(
@@ -1646,6 +1677,14 @@ struct CameraView: View {
             .accessibilityLabel(model.isRecording ? L("Stop recording") : L("Start recording"))
             Spacer()
             Button {
+                // Single mode reconfigures the session on swap; cover it
+                // with the same blur as a mode switch.
+                if !pipEnabled {
+                    flashModeBlur()
+                    // Stock resets to 1x on a front/back swap; carrying
+                    // .5x/5x across would desync pills from the preview.
+                    zoom = 1; zoomBase = 1; model.currentZoom = 1
+                }
                 mainIsBack.toggle()
                 model.noteSwap(mainIsBack: mainIsBack)
             } label: {
